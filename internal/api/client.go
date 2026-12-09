@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -44,24 +43,9 @@ const (
 	minRefreshInterval = 10 * time.Second
 )
 
-// AppVersion is sent as x-pm-appversion on every request. The API rejects
-// (5003) any appversion below its per-app floor, so this header value must
-// stay at or above the newest proton-vpn-gtk-app release. It is a var rather
-// than a const so PVPN_APPVERSION can override it without rebuilding the
-// binary when Proton raises the floor again.
-var AppVersion = envOverride("linux-vpn@6.2.0", "PVPN_APPVERSION")
-
-// UserAgent carries the same version for the server-side switchboard; the
-// two must be bumped together. PVPN_USERAGENT overrides it.
-var UserAgent = envOverride("ProtonVPN/6.2.0 (Linux; go-pvpn)", "PVPN_USERAGENT")
-
-// envOverride returns defaultValue unless key names a non-empty env var.
-func envOverride(defaultValue string, key string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return defaultValue
-}
+// The x-pm-appversion and User-Agent headers come from AppVersion() and
+// UserAgent() in appversion.go, which update themselves when Proton raises
+// its minimum supported version.
 
 // Client is the Proton VPN API client. It handles authenticated requests,
 // automatic token refresh, and retry logic.
@@ -280,6 +264,11 @@ func (e *RequestError) Error() string {
 		return fmt.Sprintf("API error %d (HTTP %d): %s (retry after %s)",
 			e.Code, e.HTTPStatus, e.Message, e.RetryAfter.Round(time.Second))
 	}
+	if e.Code == CodeAppVersionUnsupported {
+		return fmt.Sprintf("API error %d (HTTP %d): %s (sent %s; no newer version was found upstream, "+
+			"set PVPN_APPVERSION=linux-vpn@<version> to override)",
+			e.Code, e.HTTPStatus, e.Message, AppVersion())
+	}
 	return fmt.Sprintf("API error %d (HTTP %d): %s", e.Code, e.HTTPStatus, e.Message)
 }
 
@@ -472,7 +461,21 @@ func backoffWithJitter(attempt int) time.Duration {
 	return base + jitter
 }
 
+// doSingleRequest sends one request. If Proton rejects our app version
+// (5003), it looks up the current version upstream and, if that is newer,
+// resends once with it. This is the only retry here: it's a different
+// request, not a repeat of one that already failed.
 func (c *Client) doSingleRequest(ctx context.Context, method, path string, body interface{}, result interface{}) error {
+	usedVersion := AppVersion()
+	err := c.doSingleRequestOnce(ctx, method, path, body, result)
+	var reqErr *RequestError
+	if errors.As(err, &reqErr) && reqErr.Code == CodeAppVersionUnsupported && healAppVersion(ctx, usedVersion) {
+		return c.doSingleRequestOnce(ctx, method, path, body, result)
+	}
+	return err
+}
+
+func (c *Client) doSingleRequestOnce(ctx context.Context, method, path string, body interface{}, result interface{}) error {
 	// Local rate-limit gate. Once Proton has told us to back off, nothing
 	// this client would send is worth sending: the request cannot succeed
 	// and its arrival extends the limit. Fail fast without touching the
@@ -501,8 +504,8 @@ func (c *Client) doSingleRequest(ctx context.Context, method, path string, body 
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-pm-appversion", AppVersion)
-	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("x-pm-appversion", AppVersion())
+	req.Header.Set("User-Agent", UserAgent())
 
 	c.mu.RLock()
 	if c.accessToken != "" {

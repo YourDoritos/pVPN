@@ -1,0 +1,71 @@
+name: App version canary
+
+# Proton raises the minimum x-pm-appversion every few weeks. Clients heal
+# themselves at runtime (internal/api/appversion.go), but the compiled-in
+# BuiltinCoreVersion should stay current so new installs don't start out
+# rejected. This job checks daily and opens an issue when it falls behind
+# upstream or the API rejects it.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    if: github.repository == 'YourDoritos/pVPN'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compare built-in version with upstream and the live API
+        id: check
+        run: |
+          builtin=$(sed -n 's/^const BuiltinCoreVersion = "\(.*\)"$/\1/p' internal/api/appversion.go)
+          upstream=$(curl -fsS https://raw.githubusercontent.com/ProtonVPN/python-proton-vpn-api-core/stable/versions.yml \
+            | sed -n 's/^version: *//p' | head -1)
+          code=$(curl -sS -o /dev/null -w '%{http_code}' https://vpn-api.proton.me/vpn/v1/location \
+            -H "x-pm-appversion: linux-vpn@${builtin}" \
+            -H "User-Agent: ProtonVPN/${builtin} (Linux; go-pvpn)")
+          echo "builtin=$builtin upstream=$upstream api=$code"
+          stale=false
+          if [ "$code" = "422" ]; then stale=true; fi
+          if [ -n "$upstream" ] && [ "$upstream" != "$builtin" ] && \
+             [ "$(printf '%s\n%s\n' "$builtin" "$upstream" | sort -V | tail -1)" = "$upstream" ]; then
+            stale=true
+          fi
+          {
+            echo "builtin=$builtin"
+            echo "upstream=$upstream"
+            echo "code=$code"
+            echo "stale=$stale"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open an issue if the built-in version is behind
+        if: steps.check.outputs.stale == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILTIN: ${{ steps.check.outputs.builtin }}
+          UPSTREAM: ${{ steps.check.outputs.upstream }}
+          CODE: ${{ steps.check.outputs.code }}
+        run: |
+          title="Bump BuiltinCoreVersion to ${UPSTREAM}"
+          if gh issue list --state open --search "in:title \"${title}\"" --json number --jq '.[].number' | grep -q .; then
+            echo "issue already open"; exit 0
+          fi
+          gh issue create --title "$title" --body "$(cat <<EOF
+          The compiled-in app version is behind upstream.
+
+          - \`BuiltinCoreVersion\`: \`${BUILTIN}\`
+          - python-proton-vpn-api-core upstream: \`${UPSTREAM}\`
+          - API response to the built-in version: HTTP ${CODE} (422 means 5003, rejected)
+
+          Installed clients heal themselves at runtime, but new installs start
+          from the built-in value. Bump \`BuiltinCoreVersion\` in
+          \`internal/api/appversion.go\` and cut a release.
+          EOF
+          )"
