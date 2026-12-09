@@ -246,8 +246,9 @@ Toggle features from the settings tab -- changes apply on next connection:
 - **Moderate NAT** -- deterministic NAT (useful for gaming/P2P)
 - **Port Forwarding** -- get an inbound port (displayed in status tab)
 - **NetShield** -- block malware, ads, and trackers at DNS level
+- **Language** -- English or German (Deutsch). By default the TUI follows your system locale (`LANG`, `LC_MESSAGES`, ...); pick a language here to override it. Want pVPN in your language? See [internal/i18n/locales](internal/i18n/locales/README.md): it's one file to translate.
 
-Custom DNS can be set from the Settings tab in the TUI (select the **DNS** row, press Enter, type your servers), or edited directly in `~/.config/pvpn/config.toml`:
+Custom DNS can be set from the Settings tab in the TUI (select the **DNS** row, press Enter, type your servers), or edited directly in `/etc/pvpn/config.toml`:
 
 ```toml
 [dns]

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/YourDoritos/pvpn/internal/api"
+	"github.com/YourDoritos/pvpn/internal/i18n"
 	"github.com/YourDoritos/pvpn/internal/ipc"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -46,14 +47,14 @@ func NewLoginModel() LoginModel {
 	username.Focus()
 
 	password := textinput.New()
-	password.Placeholder = "password"
+	password.Placeholder = i18n.T("login.password_placeholder")
 	password.EchoMode = textinput.EchoPassword
 	password.EchoCharacter = '*'
 	password.CharLimit = 256
 	password.Width = 40
 
 	twofa := textinput.New()
-	twofa.Placeholder = "6-digit code or TOTP secret"
+	twofa.Placeholder = i18n.T("login.2fa_placeholder")
 	twofa.CharLimit = 64
 	twofa.Width = 40
 
@@ -138,7 +139,7 @@ func (m LoginModel) handleEnterDaemon(dc *ipc.Client) (LoginModel, tea.Cmd) {
 		}
 		m.step = stepLogging
 		m.password.Blur()
-		m.status = "Authenticating..."
+		m.status = i18n.T("login.authenticating")
 		m.err = nil
 		return m, m.doLoginDaemon(dc, "")
 	case step2FA:
@@ -147,7 +148,7 @@ func (m LoginModel) handleEnterDaemon(dc *ipc.Client) (LoginModel, tea.Cmd) {
 		}
 		m.step = stepLogging
 		m.twofa.Blur()
-		m.status = "Verifying 2FA..."
+		m.status = i18n.T("login.verifying_2fa")
 		return m, m.doLoginDaemon(dc, m.twofa.Value())
 	}
 	return m, nil
@@ -241,7 +242,7 @@ func (m LoginModel) handleEnter(client *api.Client, store *api.SessionStore) (Lo
 		}
 		m.step = stepLogging
 		m.password.Blur()
-		m.status = "Authenticating..."
+		m.status = i18n.T("login.authenticating")
 		m.err = nil
 		return m, m.doLogin(client, store)
 	case step2FA:
@@ -250,7 +251,7 @@ func (m LoginModel) handleEnter(client *api.Client, store *api.SessionStore) (Lo
 		}
 		m.step = stepLogging
 		m.twofa.Blur()
-		m.status = "Verifying 2FA..."
+		m.status = i18n.T("login.verifying_2fa")
 		return m, m.do2FA(client, store)
 	}
 	return m, nil
@@ -281,7 +282,7 @@ func (m LoginModel) doLogin(client *api.Client, store *api.SessionStore) tea.Cmd
 
 		auth, err := client.Login(ctx, username, password)
 		if err != nil {
-			return loginErrMsg{err: fmt.Errorf("login: %w", err)}
+			return loginErrMsg{err: fmt.Errorf("%s: %w", i18n.T("login.error_login"), err)}
 		}
 		if api.Needs2FA(auth) {
 			return login2FAMsg{}
@@ -308,12 +309,12 @@ func (m LoginModel) do2FA(client *api.Client, store *api.SessionStore) tea.Cmd {
 		if len(input) > 6 {
 			generated, err := totp.GenerateCode(input, time.Now())
 			if err != nil {
-				return loginErrMsg{err: fmt.Errorf("invalid TOTP secret: %w", err)}
+				return loginErrMsg{err: fmt.Errorf("%s: %w", i18n.T("login.error_totp"), err)}
 			}
 			code = generated
 		}
 		if err := client.Submit2FA(ctx, code); err != nil {
-			return loginErrMsg{err: fmt.Errorf("2FA failed: %w", err)}
+			return loginErrMsg{err: fmt.Errorf("%s: %w", i18n.T("login.error_2fa"), err)}
 		}
 		session := client.GetSession()
 		if err := store.Save(&session); err != nil {
@@ -329,20 +330,20 @@ func (m LoginModel) do2FA(client *api.Client, store *api.SessionStore) tea.Cmd {
 
 func (m LoginModel) View() string {
 	title := lipgloss.NewStyle().Bold(true).Foreground(ColorPrimary).Render("pVPN - Proton VPN")
-	subtitle := StyleDim.Render("Sign in with your Proton account")
+	subtitle := StyleDim.Render(i18n.T("login.subtitle"))
 
 	var fields string
 	if m.step == step2FA {
 		fields = lipgloss.JoinVertical(lipgloss.Left,
-			StyleLabel.Render("2FA Code"),
+			StyleLabel.Render(i18n.T("login.2fa")),
 			m.twofa.View(),
 		)
 	} else {
 		fields = lipgloss.JoinVertical(lipgloss.Left,
-			StyleLabel.Render("Email"),
+			StyleLabel.Render(i18n.T("login.email")),
 			m.username.View(),
 			"",
-			StyleLabel.Render("Password"),
+			StyleLabel.Render(i18n.T("login.password")),
 			m.password.View(),
 		)
 	}
@@ -354,7 +355,7 @@ func (m LoginModel) View() string {
 		statusLine = StyleWarning.Render(m.status)
 	}
 
-	help := StyleHelp.Render("tab: switch field  enter: submit  ctrl+c: quit")
+	help := StyleHelp.Render(i18n.T("login.help"))
 
 	content := lipgloss.JoinVertical(lipgloss.Left,
 		title, subtitle, "", fields, "", statusLine, "", help,

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/YourDoritos/pvpn/internal/i18n"
 	"github.com/YourDoritos/pvpn/internal/ipc"
 	"github.com/YourDoritos/pvpn/internal/vpn"
 	tea "github.com/charmbracelet/bubbletea"
@@ -271,11 +272,11 @@ func (m StatusModel) viewConnecting() string {
 	flag := countryFlag(m.country)
 	spinner := StyleWarning.Render(spinnerFrames[m.spinnerIdx])
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		StyleTitle.Render(spinner+" Connecting..."),
+		StyleTitle.Render(spinner+" "+i18n.T("status.connecting")),
 		"",
-		kvRow("Server", fmt.Sprintf("%s %s", flag, m.serverName)),
+		kvRow(i18n.T("status.server"), fmt.Sprintf("%s %s", flag, m.serverName)),
 		"",
-		StyleDim.Render("Establishing tunnel..."),
+		StyleDim.Render(i18n.T("status.establishing")),
 	)
 	box := StyleBox.Width(50).Render(content)
 	return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, box)
@@ -283,21 +284,21 @@ func (m StatusModel) viewConnecting() string {
 
 func (m StatusModel) viewConnected() string {
 	flag := countryFlag(m.country)
-	badge := StyleBadgeSuccess.Render("CONNECTED")
+	badge := StyleBadgeSuccess.Render(i18n.T("status.connected"))
 	title := lipgloss.JoinHorizontal(lipgloss.Center, badge, "  ", m.serverName)
 	duration := time.Since(m.connectedAt).Round(time.Second)
 
 	rows := []string{
 		title, "",
-		kvRow("Server", fmt.Sprintf("%s %s", flag, m.serverName)),
-		kvRow("Country", fmt.Sprintf("%s %s", flag, m.country)),
-		kvRow("Server IP", m.info.ServerIP),
-		kvRow("Duration", formatDuration(duration)),
+		kvRow(i18n.T("status.server"), fmt.Sprintf("%s %s", flag, m.serverName)),
+		kvRow(i18n.T("status.country"), fmt.Sprintf("%s %s", flag, m.country)),
+		kvRow(i18n.T("status.server_ip"), m.info.ServerIP),
+		kvRow(i18n.T("status.duration"), formatDuration(duration)),
 	}
 
 	if m.entryCountry != "" {
 		rows = append(rows,
-			kvRow("Route", fmt.Sprintf("%s %s -> %s %s",
+			kvRow(i18n.T("status.route"), fmt.Sprintf("%s %s -> %s %s",
 				countryFlag(m.entryCountry), m.entryCountry,
 				countryFlag(m.country), m.country)))
 	}
@@ -307,19 +308,19 @@ func (m StatusModel) viewConnected() string {
 		if m.forwardedProto != "" {
 			value += " (" + m.forwardedProto + ")"
 		}
-		rows = append(rows, kvRow("Port Forward", value))
+		rows = append(rows, kvRow(i18n.T("status.port_forward"), value))
 	}
 
 	if m.stats != nil {
 		rows = append(rows, "",
-			StyleDim.Render("--- Traffic ---"),
-			kvRow("Upload", formatBytes(m.stats.TxBytes)),
-			kvRow("Download", formatBytes(m.stats.RxBytes)),
-			kvRow("Handshake", m.stats.LastHandshake.Format("15:04:05")),
+			StyleDim.Render(i18n.T("status.traffic")),
+			kvRow(i18n.T("status.upload"), formatBytes(m.stats.TxBytes)),
+			kvRow(i18n.T("status.download"), formatBytes(m.stats.RxBytes)),
+			kvRow(i18n.T("status.handshake"), m.stats.LastHandshake.Format("15:04:05")),
 		)
 	}
 
-	rows = append(rows, "", StyleHelp.Render("d: disconnect  r: refresh stats"))
+	rows = append(rows, "", StyleHelp.Render(i18n.T("status.help_connected")))
 
 	content := lipgloss.JoinVertical(lipgloss.Left, rows...)
 	box := StyleActiveBox.Width(50).Render(content)
@@ -328,9 +329,9 @@ func (m StatusModel) viewConnected() string {
 
 func (m StatusModel) viewError() string {
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		StyleError.Render("Connection Failed"), "",
+		StyleError.Render(i18n.T("status.failed")), "",
 		StyleNormal.Render(m.err.Error()), "",
-		StyleHelp.Render("d/esc: back to servers  2: servers  3: settings"),
+		StyleHelp.Render(i18n.T("status.help_error")),
 	)
 	box := StyleBox.Width(60).Render(content)
 	return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, box)
@@ -340,13 +341,13 @@ func (m StatusModel) viewReconnecting() string {
 	flag := countryFlag(m.country)
 	spinner := StyleWarning.Render(spinnerFrames[m.spinnerIdx])
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		StyleWarning.Render(spinner+" Reconnecting..."),
+		StyleWarning.Render(spinner+" "+i18n.T("status.reconnecting")),
 		"",
-		kvRow("Server", fmt.Sprintf("%s %s", flag, m.serverName)),
+		kvRow(i18n.T("status.server"), fmt.Sprintf("%s %s", flag, m.serverName)),
 		"",
-		StyleDim.Render("Connection lost. Attempting to reconnect..."),
+		StyleDim.Render(i18n.T("status.connection_lost")),
 		"",
-		StyleHelp.Render("d: cancel and disconnect"),
+		StyleHelp.Render(i18n.T("status.help_reconnecting")),
 	)
 	box := StyleBox.Width(50).Render(content)
 	return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, box)
@@ -354,8 +355,8 @@ func (m StatusModel) viewReconnecting() string {
 
 func (m StatusModel) viewDisconnecting() string {
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		StyleTitle.Render("Disconnecting..."), "",
-		StyleDim.Render("Tearing down VPN tunnel..."),
+		StyleTitle.Render(i18n.T("status.disconnecting")), "",
+		StyleDim.Render(i18n.T("status.tearing_down")),
 	)
 	box := StyleBox.Width(50).Render(content)
 	return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, box)
@@ -363,16 +364,31 @@ func (m StatusModel) viewDisconnecting() string {
 
 func (m StatusModel) viewDisconnected() string {
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		StyleTitle.Render("Not Connected"), "",
-		StyleDim.Render("Select a server to connect."), "",
-		StyleHelp.Render("press 2 to browse servers"),
+		StyleTitle.Render(i18n.T("status.not_connected")), "",
+		StyleDim.Render(i18n.T("status.select_server")), "",
+		StyleHelp.Render(i18n.T("status.help_disconnected")),
 	)
 	box := StyleBox.Width(50).Render(content)
 	return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, box)
 }
 
+// statusLabelKeys are every label kvRow is given, so the label column can
+// be as wide as the longest one in the current language. A fixed width
+// wrapped German's "Portweiterleitung" onto a second line.
+var statusLabelKeys = []string{
+	"status.server", "status.country", "status.server_ip", "status.duration",
+	"status.route", "status.port_forward", "status.upload", "status.download",
+	"status.handshake",
+}
+
 func kvRow(label, value string) string {
-	return StyleLabel.Render(label) + StyleValue.Render("  "+value)
+	width := StyleLabel.GetWidth()
+	for _, k := range statusLabelKeys {
+		if w := lipgloss.Width(i18n.T(k)) + 1; w > width {
+			width = w
+		}
+	}
+	return StyleLabel.Width(width).Render(label) + StyleValue.Render("  "+value)
 }
 
 func formatDuration(d time.Duration) string {
