@@ -7,6 +7,7 @@ import (
 
 	"github.com/YourDoritos/pvpn/internal/api"
 	"github.com/YourDoritos/pvpn/internal/config"
+	"github.com/YourDoritos/pvpn/internal/i18n"
 	"github.com/YourDoritos/pvpn/internal/ipc"
 	"github.com/YourDoritos/pvpn/internal/network"
 	"github.com/YourDoritos/pvpn/internal/vpn"
@@ -72,6 +73,11 @@ type connectErrorMsg struct{ Err error }
 type daemonEventMsg struct{ Event *ipc.Event }
 
 func NewApp(client *api.Client, store *api.SessionStore, cfg *config.Config) App {
+	// Set the language before building any view: the login model bakes
+	// its placeholders in at construction.
+	if cfg != nil {
+		i18n.SetLanguage(cfg.UI.Language)
+	}
 	return App{
 		view:   ViewLoading,
 		client: client,
@@ -101,6 +107,23 @@ func (a App) inputFocused() bool {
 		return a.servers.InputFocused()
 	}
 	return false
+}
+
+// syncLanguage applies the configured UI language whenever it differs from
+// the one in use. Checking on every update, rather than only where the
+// Settings tab changes it, also catches cfg.Reload() pulling in a value
+// another pvpn instance saved.
+func (a App) syncLanguage() {
+	if a.cfg == nil {
+		return
+	}
+	want := a.cfg.UI.Language
+	if want == "" {
+		want = i18n.Auto
+	}
+	if want != i18n.Preference() {
+		i18n.SetLanguage(want)
+	}
 }
 
 // IsDaemonMode returns true if the TUI is connected to the daemon via IPC.
@@ -180,6 +203,8 @@ type daemonConnectedMsg struct {
 
 func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
+
+	a.syncLanguage()
 
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -432,6 +457,7 @@ func (a App) View() string {
 	if a.width == 0 {
 		return ""
 	}
+	a.syncLanguage()
 
 	var content string
 	switch a.view {
@@ -442,7 +468,7 @@ func (a App) View() string {
 				lipgloss.JoinVertical(lipgloss.Left,
 					lipgloss.NewStyle().Bold(true).Foreground(ColorPrimary).Render("pVPN"),
 					"",
-					StyleDim.Render("Connecting..."),
+					StyleDim.Render(i18n.T("app.connecting")),
 				),
 			),
 		)
@@ -484,9 +510,9 @@ func RenderNav(width int, active View, extra string) string {
 		label string
 		view  View
 	}{
-		{"1", "Status", ViewStatus},
-		{"2", "Servers", ViewServers},
-		{"3", "Settings", ViewSettings},
+		{"1", i18n.T("nav.status"), ViewStatus},
+		{"2", i18n.T("nav.servers"), ViewServers},
+		{"3", i18n.T("nav.settings"), ViewSettings},
 	}
 
 	activeTab := lipgloss.NewStyle().

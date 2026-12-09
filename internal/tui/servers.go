@@ -7,6 +7,7 @@ import (
 
 	"github.com/YourDoritos/pvpn/internal/api"
 	"github.com/YourDoritos/pvpn/internal/config"
+	"github.com/YourDoritos/pvpn/internal/i18n"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -73,7 +74,7 @@ type gridEntry struct {
 
 func NewServersModel(vpnInfo *api.VPNInfoResponse) ServersModel {
 	search := textinput.New()
-	search.Placeholder = "search..."
+	search.Placeholder = i18n.T("servers.search_placeholder")
 	search.CharLimit = 64
 	search.Width = sidebarWidth - 8
 
@@ -491,8 +492,10 @@ func (m *ServersModel) applySearch() {
 	filtered := m.grid[:0]
 	for _, g := range m.grid {
 		name := countryName(g.country)
+		english := i18n.CountryEnglish(isoCountry(g.country))
 		if strings.Contains(strings.ToLower(g.country), query) ||
-			strings.Contains(strings.ToLower(name), query) {
+			strings.Contains(strings.ToLower(name), query) ||
+			strings.Contains(strings.ToLower(english), query) {
 			filtered = append(filtered, g)
 		}
 	}
@@ -507,11 +510,11 @@ func (m *ServersModel) applySearch() {
 func (m ServersModel) View() string {
 	if m.loading {
 		return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center,
-			StyleDim.Render("Loading servers..."))
+			StyleDim.Render(i18n.T("servers.loading")))
 	}
 	if m.err != nil {
 		return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center,
-			StyleError.Render(fmt.Sprintf("Error: %v", m.err)))
+			StyleError.Render(i18n.T("servers.error", m.err)))
 	}
 
 	sidebar := m.viewSidebar()
@@ -540,15 +543,15 @@ func (m ServersModel) viewSidebar() string {
 	var btnFg lipgloss.Color
 	switch m.vpnState {
 	case "connecting":
-		btnText = "connecting..."
+		btnText = i18n.T("servers.btn_connecting")
 		btnBorderColor = ColorWarning
 		btnFg = ColorWarning
 	case "connected":
-		btnText = "Q change server"
+		btnText = i18n.T("servers.btn_change")
 		btnBorderColor = ColorSuccess
 		btnFg = ColorSuccess
 	default:
-		btnText = "Q connect"
+		btnText = i18n.T("servers.btn_connect")
 		btnBorderColor = ColorError
 		btnFg = ColorError
 	}
@@ -564,7 +567,7 @@ func (m ServersModel) viewSidebar() string {
 	var lastLine string
 	if m.lastCountry != "" {
 		flag := countryFlag(m.lastCountry)
-		lastLine = StyleDim.Render(" last: " + flag + " " + m.lastCountry)
+		lastLine = StyleDim.Render(" " + i18n.T("servers.last") + " " + flag + " " + m.lastCountry)
 	}
 
 	// --- Search box ---
@@ -579,11 +582,11 @@ func (m ServersModel) viewSidebar() string {
 		searchStyle = searchStyle.BorderForeground(ColorAccent)
 		searchBox = searchStyle.Render(m.search.View())
 	} else {
-		searchBox = searchStyle.Render(StyleDim.Render("/ search..."))
+		searchBox = searchStyle.Render(StyleDim.Render(i18n.T("servers.search_hint")))
 	}
 
 	// --- Filters ---
-	filterLines := []string{StyleDim.Render("--- filters ---")}
+	filterLines := []string{StyleDim.Render(i18n.T("servers.filters"))}
 	filters := []struct {
 		key    string
 		label  string
@@ -607,19 +610,22 @@ func (m ServersModel) viewSidebar() string {
 
 	// --- Nav help ---
 	var navLines []string
-	navLines = append(navLines, StyleDim.Render("--- nav ---"))
-	navLines = append(navLines, StyleDim.Render(" j/k   move"))
-	if m.mode == modeGrid {
-		navLines = append(navLines, StyleDim.Render(" h/l   move"))
-		navLines = append(navLines, StyleDim.Render(" enter  servers"))
-		navLines = append(navLines, StyleDim.Render(" q      quick"))
-		navLines = append(navLines, StyleDim.Render(" Q      last"))
-	} else {
-		navLines = append(navLines, StyleDim.Render(" enter  connect"))
-		navLines = append(navLines, StyleDim.Render(" q      best"))
-		navLines = append(navLines, StyleDim.Render(" esc    back"))
+	navLine := func(key, labelKey string) string {
+		return StyleDim.Render(fmt.Sprintf(" %-6s %s", key, i18n.T(labelKey)))
 	}
-	navLines = append(navLines, StyleDim.Render(" /      search"))
+	navLines = append(navLines, StyleDim.Render(i18n.T("servers.nav")))
+	navLines = append(navLines, navLine("j/k", "servers.nav_move"))
+	if m.mode == modeGrid {
+		navLines = append(navLines, navLine("h/l", "servers.nav_move"))
+		navLines = append(navLines, navLine("enter", "servers.nav_servers"))
+		navLines = append(navLines, navLine("q", "servers.nav_quick"))
+		navLines = append(navLines, navLine("Q", "servers.nav_last"))
+	} else {
+		navLines = append(navLines, navLine("enter", "servers.nav_connect"))
+		navLines = append(navLines, navLine("q", "servers.nav_best"))
+		navLines = append(navLines, navLine("esc", "servers.nav_back"))
+	}
+	navLines = append(navLines, navLine("/", "servers.nav_search"))
 	navSection := lipgloss.JoinVertical(lipgloss.Left, navLines...)
 
 	parts := []string{connectBtn}
@@ -650,7 +656,7 @@ func (m ServersModel) viewGrid() string {
 	for _, g := range m.grid {
 		totalServers += g.count
 	}
-	info := StyleDim.Render(fmt.Sprintf(" %d servers \u00b7 %d countries", totalServers, len(m.grid)))
+	info := StyleDim.Render(" " + i18n.T("servers.summary", totalServers, len(m.grid)))
 
 	visRows := m.visibleRows()
 	totalRows := int(math.Ceil(float64(len(m.grid)) / float64(cols)))
@@ -694,17 +700,17 @@ func (m ServersModel) viewGrid() string {
 
 func (m ServersModel) viewServerList() string {
 	if len(m.filtered) == 0 {
-		title := " No servers found"
+		title := " " + i18n.T("servers.none_found")
 		if m.listCountry != "" {
 			flag := countryFlag(m.listCountry)
-			title = fmt.Sprintf(" %s %s — no servers", flag, m.listCountry)
+			title = " " + i18n.T("servers.none_in_country", flag, m.listCountry)
 		}
 		return lipgloss.NewStyle().Padding(1, 2).Render(StyleDim.Render(title))
 	}
 
 	country := m.filtered[0].ExitCountry
 	flag := countryFlag(country)
-	title := StyleTitle.Render(fmt.Sprintf(" %s %s — %d servers", flag, country, len(m.filtered)))
+	title := StyleTitle.Render(" " + i18n.Plural("servers.list_title", len(m.filtered), flag, country))
 
 	visH := m.visibleListRows()
 	start := m.listScrollY
@@ -801,13 +807,13 @@ func (m ServersModel) renderCard(idx int) string {
 
 	flag := countryFlag(entry.country)
 	cName := countryName(entry.country)
-	countText := StyleDim.Render(fmt.Sprintf("%d servers", entry.count))
-	if entry.count == 1 {
-		countText = StyleDim.Render("1 server")
-	}
+	countText := StyleDim.Render(i18n.Plural("servers.count", entry.count))
 
+	// The card holds 14 columns: flag (2), a space, and 11 for the name.
+	// Longer names ("United Kingdom", "Nordmazedonien") used to wrap onto
+	// a third line, which made that card taller than its row.
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		fmt.Sprintf("%s %s", flag, cName),
+		fmt.Sprintf("%s %s", flag, truncateWidth(cName, cardInnerW-2-3)),
 		countText,
 	)
 
@@ -815,6 +821,19 @@ func (m ServersModel) renderCard(idx int) string {
 		return cardBorderSelected.Render(content)
 	}
 	return cardBorderNormal.Render(content)
+}
+
+// truncateWidth shortens s to at most width display columns, ending in an
+// ellipsis when it had to cut.
+func truncateWidth(s string, width int) string {
+	if lipgloss.Width(s) <= width {
+		return s
+	}
+	runes := []rune(s)
+	for len(runes) > 0 && lipgloss.Width(string(runes))+1 > width {
+		runes = runes[:len(runes)-1]
+	}
+	return string(runes) + "…"
 }
 
 // isoCountry maps the codes Proton's API uses to the ISO 3166-1 alpha-2 ones
@@ -839,27 +858,8 @@ func countryFlag(code string) string {
 	return string(rune(0x1F1E6+int(code[0])-'A')) + string(rune(0x1F1E6+int(code[1])-'A'))
 }
 
+// countryName returns the country's name in the current UI language.
+// The names live in internal/i18n/locales; an unknown code is shown as is.
 func countryName(code string) string {
-	names := map[string]string{
-		"AD": "Andorra", "AE": "United Arab Emirates", "AL": "Albania", "AM": "Armenia",
-		"AR": "Argentina", "AT": "Austria", "AU": "Australia", "BA": "Bosnia", "BE": "Belgium",
-		"BG": "Bulgaria", "BR": "Brazil", "CA": "Canada", "CH": "Switzerland", "CL": "Chile",
-		"CO": "Colombia", "CR": "Costa Rica", "CY": "Cyprus", "CZ": "Czech Republic",
-		"DE": "Germany", "DK": "Denmark", "EE": "Estonia", "EG": "Egypt", "ES": "Spain",
-		"FI": "Finland", "FR": "France", "GB": "United Kingdom", "GE": "Georgia", "GR": "Greece",
-		"HK": "Hong Kong", "HR": "Croatia", "HU": "Hungary", "ID": "Indonesia", "IE": "Ireland",
-		"IL": "Israel", "IN": "India", "IS": "Iceland", "IT": "Italy", "JP": "Japan",
-		"KH": "Cambodia", "KR": "South Korea", "KZ": "Kazakhstan", "LT": "Lithuania",
-		"LU": "Luxembourg", "LV": "Latvia", "MD": "Moldova", "MK": "North Macedonia",
-		"MX": "Mexico", "MY": "Malaysia", "NG": "Nigeria", "NL": "Netherlands", "NO": "Norway",
-		"NZ": "New Zealand", "PA": "Panama", "PE": "Peru", "PH": "Philippines", "PK": "Pakistan",
-		"PL": "Poland", "PR": "Puerto Rico", "PT": "Portugal", "RO": "Romania", "RS": "Serbia",
-		"SE": "Sweden", "SG": "Singapore", "SI": "Slovenia", "SK": "Slovakia", "TH": "Thailand",
-		"TR": "Turkey", "TW": "Taiwan", "UA": "Ukraine", "US": "United States", "VN": "Vietnam",
-		"ZA": "South Africa",
-	}
-	if name, ok := names[strings.ToUpper(isoCountry(code))]; ok {
-		return name
-	}
-	return code
+	return i18n.Country(isoCountry(code))
 }

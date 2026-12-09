@@ -13,6 +13,13 @@ type Config struct {
 	Features   FeaturesConfig   `toml:"features"`
 	Server     ServerConfig     `toml:"server"`
 	DNS        DNSConfig        `toml:"dns"`
+	UI         UIConfig         `toml:"ui"`
+}
+
+type UIConfig struct {
+	// Language is "auto" to follow the system locale, or a language code
+	// such as "en" or "de". See internal/i18n.
+	Language string `toml:"language"`
 }
 
 type ConnectionConfig struct {
@@ -82,6 +89,7 @@ func DefaultConfig() *Config {
 		},
 		Server: ServerConfig{},
 		DNS:    DNSConfig{},
+		UI:     UIConfig{Language: "auto"},
 	}
 }
 
