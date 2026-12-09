@@ -1001,10 +1001,25 @@ func nextBackoff(current, ceiling time.Duration) time.Duration {
 	return next
 }
 
-// waitForNetwork polls until a default gateway is present in the main routing
-// table, meaning the underlying network (WiFi/ethernet) is back after suspend.
-// Returns true if network came back within the timeout, false otherwise.
+// waitForNetwork is a thin method wrapper around WaitForDefaultRoute so the
+// reconnect loop reads naturally. See WaitForDefaultRoute for semantics.
 func (c *Connection) waitForNetwork(ctx context.Context, timeout time.Duration) bool {
+	return WaitForDefaultRoute(ctx, timeout)
+}
+
+// WaitForDefaultRoute polls until a default gateway is present in the main
+// routing table, meaning the underlying network (WiFi/ethernet) is back after
+// suspend. It returns as soon as the route appears (checked every 500ms), so
+// it is NOT a static timer — timeout only bounds the worst case. Returns true
+// if the route came back within the timeout, false if the timeout or ctx
+// elapsed first. Exported so the daemon's manual connect path can wait for the
+// network exactly like the reconnect loop does, rather than firing a cert
+// request into a dead route and spamming "network is unreachable".
+func WaitForDefaultRoute(ctx context.Context, timeout time.Duration) bool {
+	// Fast path: route is already up, don't wait for the first tick.
+	if hasDefaultRoute() {
+		return true
+	}
 	deadline := time.After(timeout)
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()

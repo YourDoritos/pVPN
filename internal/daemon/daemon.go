@@ -588,6 +588,20 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string) error {
 		PortForwarding: d.cfg.Features.PortForwarding,
 	}
 
+	// Wait for the physical network's default route before firing the cert
+	// request. Right after a suspend/resume the WiFi link often reports
+	// carrier=up within seconds but the IPv4 lease/route can take 45s–2min to
+	// return; dialing the pinned API IPs during that window fails with
+	// "network is unreachable" and burns the 6s HTTP retry budget, surfacing a
+	// confusing "request certificate: max retries exceeded" to the user. This
+	// mirrors the reconnect loop's waitForNetwork guard. It returns the instant
+	// the route appears (polled every 500ms), so it is not a static delay —
+	// 90s only bounds the slow-wake case, leaving headroom in the 2-min connect
+	// context for the handshake itself.
+	if !vpn.WaitForDefaultRoute(ctx, 90*time.Second) {
+		return fmt.Errorf("network not available: no default route after 90s (is WiFi connected?)")
+	}
+
 	cert, err := d.client.RequestCert(ctx, kp, certFeatures)
 	if err != nil {
 		return fmt.Errorf("request certificate: %w", err)
