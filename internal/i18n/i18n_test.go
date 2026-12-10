@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestMain(m *testing.M) {
@@ -149,6 +150,39 @@ func TestPlaceholdersMatch(t *testing.T) {
 	}
 }
 
+// fitLimits is how many columns a string has before it wraps or spills:
+// the inner width of the box it is drawn in (box width less padding), or
+// the sidebar's connect button. Keep in step with the widths in
+// internal/tui (StyleBox padding is 2 per side).
+var fitLimits = map[string]int{
+	"login.help":               46, // login box, 50
+	"status.help_connected":    46, // status box, 50
+	"status.help_reconnecting": 46,
+	"status.help_disconnected": 46,
+	"status.help_error":        56, // error box, 60
+	"settings.help":            66, // settings box, 70
+	"settings.help_language":   46, // language picker, 50
+	"servers.btn_connecting":   16, // connect button
+	"servers.btn_change":       16,
+	"servers.btn_connect":      16,
+}
+
+// A key-hint line that wraps splits a "[key] action" pair across two
+// lines, which is hard to read. Applies to every language.
+func TestStringsFit(t *testing.T) {
+	for code, c := range catalogs {
+		for key, limit := range fitLimits {
+			s, ok := c.Strings[key]
+			if !ok {
+				continue
+			}
+			if n := utf8.RuneCountInString(s); n > limit {
+				t.Errorf("%s.toml %q is %d columns, the box holds %d: %q", code, key, n, limit, s)
+			}
+		}
+	}
+}
+
 func TestDetect(t *testing.T) {
 	cases := []struct {
 		env  map[string]string
@@ -157,10 +191,10 @@ func TestDetect(t *testing.T) {
 		{map[string]string{"LANG": "de_DE.UTF-8"}, "de"},
 		{map[string]string{"LANG": "de_AT.UTF-8@euro"}, "de"},
 		{map[string]string{"LANG": "en_US.UTF-8"}, "en"},
-		{map[string]string{"LANG": "fr_FR.UTF-8"}, "en"},
+		{map[string]string{"LANG": "ja_JP.UTF-8"}, "en"},
 		{map[string]string{"LANG": "en_US.UTF-8", "LC_MESSAGES": "de_DE.UTF-8"}, "de"},
 		{map[string]string{"LANG": "de_DE.UTF-8", "LC_ALL": "en_GB.UTF-8"}, "en"},
-		{map[string]string{"LANG": "en_US.UTF-8", "LANGUAGE": "fr:de:en"}, "de"},
+		{map[string]string{"LANG": "en_US.UTF-8", "LANGUAGE": "ja:de:en"}, "de"},
 		{map[string]string{"LANG": "C", "LANGUAGE": "de"}, "en"},
 		{map[string]string{"LANG": "C.UTF-8"}, "en"},
 		{map[string]string{}, "en"},
