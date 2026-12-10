@@ -51,6 +51,7 @@ type ConnectionInfo struct {
 	ServerName     string
 	ServerIP       string
 	ServerCountry  string
+	ServerCity     string
 	EntryCountry   string // Non-empty for Secure Core connections
 	ConnectedAt    time.Time
 	State          State
@@ -522,6 +523,7 @@ func (c *Connection) doConnect(ctx context.Context, server *api.LogicalServer, k
 		ServerName:    server.Name,
 		ServerIP:      ps.EntryIP,
 		ServerCountry: server.ExitCountry,
+		ServerCity:    server.City,
 		EntryCountry:  entryCountry,
 		ConnectedAt:   time.Now(),
 		State:         StateConnected,

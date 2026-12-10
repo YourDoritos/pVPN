@@ -26,6 +26,14 @@ const (
 	ipcFrameReadTimeout = 5 * time.Second
 	ipcWriteTimeout     = 2 * time.Second
 	clientEventBuffer   = 64
+
+	// statsBroadcastInterval is how often broadcastStats pushes a
+	// stats-update event to watch clients (shell bar, TUI). Clients
+	// derive rx/tx rates from the byte-counter delta over the
+	// inter-arrival interval, so this directly sets how fresh the
+	// displayed rates are. 500ms keeps them near-live without the
+	// jitter (and 10 WG stats queries/sec) of a 100ms tick.
+	statsBroadcastInterval = 500 * time.Millisecond
 )
 
 type clientState struct {
@@ -70,6 +78,7 @@ type Daemon struct {
 	// netmon events don't pile up multiple in-flight retries.
 	initSessionMu sync.Mutex
 
+	cfgMu  sync.RWMutex
 	cfg    *config.Config
 	client *api.Client
 	store  *api.SessionStore
@@ -106,6 +115,23 @@ type Daemon struct {
 	netMon   *networkMonitor
 	ctx      context.Context
 	cancel   context.CancelFunc
+
+	// version is injected by the pvpnd binary; reported by daemon-info.
+	version string
+	// startedAt backs daemon-info uptime.
+	startedAt time.Time
+	// socketPath is the live listener path (honors PVPN_SOCKET).
+	socketPath string
+
+	// Connection intent surfaced by cmdStatus so polling clients see
+	// Connecting while the async connect is still in flight, and Error
+	// with the last real failure instead of a bare Disconnected.
+	// Guarded by mu.
+	connectInFlight   bool
+	connectingServer  string
+	connectingCountry string
+	connectingEntry   string
+	lastError         string
 }
 
 // New creates a new daemon instance.
@@ -121,11 +147,28 @@ func New(cfg *config.Config, client *api.Client, store *api.SessionStore) *Daemo
 		sessionReady: make(chan struct{}),
 		ctx:          ctx,
 		cancel:       cancel,
+		startedAt:    time.Now(),
+		version:      "dev",
 	}
+}
+
+// SetVersion records the daemon binary version for daemon-info. It must
+// be called before Run; later calls are harmless but not expected.
+func (d *Daemon) SetVersion(v string) {
+	if v == "" {
+		return
+	}
+	d.mu.Lock()
+	d.version = v
+	d.mu.Unlock()
 }
 
 // Run starts the daemon: IPC listener + optional auto-connect.
 func (d *Daemon) Run(socketPath string) error {
+	d.mu.Lock()
+	d.socketPath = socketPath
+	d.mu.Unlock()
+
 	// Ensure socket directory exists
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0755); err != nil {
 		return fmt.Errorf("create socket dir: %w", err)
@@ -173,7 +216,10 @@ func (d *Daemon) Run(socketPath string) error {
 	// Clean up any stale VPN state from a previous daemon instance
 	vpn.ForceCleanup()
 	// Reconcile orphaned preboot/runtime kill switch if disabled in config.toml.
-	vpn.ReconcileKillSwitch(d.cfg.Connection.KillSwitch)
+	d.cfgMu.RLock()
+	killSwitchEnabled := d.cfg.Connection.KillSwitch
+	d.cfgMu.RUnlock()
+	vpn.ReconcileKillSwitch(killSwitchEnabled)
 
 	// Monitor system suspend/resume to trigger VPN reconnection on wake
 	d.sleepMon = newSleepMonitor(d.onSystemWake)
@@ -394,7 +440,7 @@ func (d *Daemon) noteInitResult(err error) {
 }
 
 func (d *Daemon) autoConnect() {
-	if !d.cfg.Connection.AutoConnect {
+	if !d.autoConnectEnabled() {
 		return
 	}
 	// Wait for session init to finish (no fixed timeout — just wait for the signal)
@@ -404,6 +450,12 @@ func (d *Daemon) autoConnect() {
 		return
 	}
 	d.doAutoConnect()
+}
+
+func (d *Daemon) autoConnectEnabled() bool {
+	d.cfgMu.RLock()
+	defer d.cfgMu.RUnlock()
+	return d.cfg.Connection.AutoConnect
 }
 
 // doAutoConnect runs the auto-connect logic assuming session init has
@@ -422,13 +474,22 @@ func (d *Daemon) doAutoConnect() {
 	}
 
 	// Smart auto-connect: use last country + saved filters to find best server
+	d.cfgMu.RLock()
+	country := d.cfg.Server.LastCountry
+	filterTor := d.cfg.Server.FilterTor
+	filterStreaming := d.cfg.Server.FilterStreaming
+	filterSecureCore := d.cfg.Server.FilterSecureCore
+	filterP2P := d.cfg.Server.FilterP2P
+	defaultProfile := d.cfg.DefaultProfile
+	d.cfgMu.RUnlock()
+
 	filter := api.ServerFilter{
 		OnlineOnly: true,
-		Country:    d.cfg.Server.LastCountry,
-		Tor:        d.cfg.Server.FilterTor,
-		Streaming:  d.cfg.Server.FilterStreaming,
-		SecureCore: d.cfg.Server.FilterSecureCore,
-		P2P:        d.cfg.Server.FilterP2P,
+		Country:    country,
+		Tor:        filterTor,
+		Streaming:  filterStreaming,
+		SecureCore: filterSecureCore,
+		P2P:        filterP2P,
 	}
 	server := api.FindFastestServer(servers, filter, d.userTier())
 
@@ -451,7 +512,39 @@ func (d *Daemon) doAutoConnect() {
 
 	log.Printf("Auto-connecting to %s (%s)...", server.Name, server.ExitCountry)
 	gen := d.nextConnectGen()
-	if err := d.doConnect(server, d.cfg.Connection.Protocol, gen); err != nil && !errors.Is(err, context.Canceled) {
+
+	// Publish the in-flight intent so polling clients see Connecting
+	// during the boot-time auto-connect too. Skip if a newer request
+	// already superseded this generation.
+	d.mu.Lock()
+	if d.connectGen == gen {
+		d.connectInFlight = true
+		d.connectingServer = server.Name
+		d.connectingCountry = server.ExitCountry
+		d.connectingEntry = server.EntryCountry
+		d.lastError = ""
+	}
+	d.mu.Unlock()
+
+	// Pass no explicit protocol: the active profile is applied inside
+	// doConnect, and its protocol must be honored. Pre-reading
+	// d.cfg.Connection.Protocol here would capture the value before
+	// applyProfile runs.
+	err := d.doConnect(server, "", gen, defaultProfile)
+
+	d.mu.Lock()
+	if d.connectGen == gen {
+		d.connectInFlight = false
+		d.connectingServer = ""
+		d.connectingCountry = ""
+		d.connectingEntry = ""
+		if err != nil && !errors.Is(err, context.Canceled) {
+			d.lastError = err.Error()
+		}
+	}
+	d.mu.Unlock()
+
+	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("Auto-connect failed: %v", err)
 	}
 }
@@ -553,18 +646,57 @@ func (d *Daemon) handleCommand(req *ipc.Request, c *ipc.Conn) *ipc.Response {
 		return d.cmdSettings(req.Params)
 	case "logout":
 		return d.cmdLogout()
+	case "daemon-info":
+		return d.cmdDaemonInfo()
 	default:
-		return &ipc.Response{OK: false, Error: fmt.Sprintf("unknown command: %s", req.Command)}
+		return &ipc.Response{
+			OK:    false,
+			Code:  ipc.CodeUnknownCommand,
+			Error: fmt.Sprintf("unknown command: %s", req.Command),
+		}
 	}
+}
+
+// cmdDaemonInfo reports process-level state for `pvpnctl daemon --json`.
+func (d *Daemon) cmdDaemonInfo() *ipc.Response {
+	d.mu.RLock()
+	socketPath := d.socketPath
+	version := d.version
+	startedAt := d.startedAt
+	authenticated := d.client.IsAuthenticated()
+	d.mu.RUnlock()
+
+	d.cfgMu.RLock()
+	killSwitch := d.cfg.Connection.KillSwitch
+	d.cfgMu.RUnlock()
+
+	info := ipc.DaemonInfo{
+		SocketPath:    socketPath,
+		Reachable:     true,
+		Authenticated: authenticated,
+		KillSwitch:    killSwitch,
+		Version:       version,
+	}
+	if !startedAt.IsZero() {
+		info.UptimeSec = int64(time.Since(startedAt).Seconds())
+	}
+
+	return &ipc.Response{OK: true, Data: ipc.MarshalData(info)}
 }
 
 func (d *Daemon) cmdStatus() *ipc.Response {
 	d.mu.RLock()
 	conn := d.conn
+	inFlight := d.connectInFlight
+	connectingServer := d.connectingServer
+	connectingCountry := d.connectingCountry
+	connectingEntry := d.connectingEntry
+	lastError := d.lastError
 	authenticated := d.client.IsAuthenticated()
+	vpnInfo := d.vpnInfo
 	d.mu.RUnlock()
 
-	data := ipc.StatusData{State: "disconnected"}
+	data := ipc.StatusData{State: "Disconnected"}
 
 	if !authenticated {
 		data.State = "not_authenticated"
@@ -572,20 +704,31 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 	}
 
 	data.Username = d.client.LoginEmail()
-	d.mu.RLock()
-	if d.vpnInfo != nil {
-		data.PlanName = d.vpnInfo.VPN.PlanTitle
+	if vpnInfo != nil {
+		data.PlanName = vpnInfo.VPN.PlanTitle
 	}
-	d.mu.RUnlock()
 
-	if conn != nil {
+	switch {
+	case inFlight:
+		// A connect request has been accepted but the tunnel is not up
+		// yet. Reporting Disconnected here made polling clients race the
+		// asynchronous connect and show the wrong state.
+		data.State = "Connecting"
+		data.Server = connectingServer
+		data.Country = connectingCountry
+		data.EntryCountry = connectingEntry
+	case conn != nil:
 		info := conn.Info()
 		data.State = info.State.String()
 		data.Server = info.ServerName
 		data.ServerIP = info.ServerIP
 		data.Country = info.ServerCountry
+		data.City = info.ServerCity
 		data.EntryCountry = info.EntryCountry
-		if info.State == vpn.StateConnected {
+		if !info.ConnectedAt.IsZero() {
+			data.ConnectedAt = info.ConnectedAt.UTC().Format(time.RFC3339)
+		}
+		if info.State == vpn.StateConnected && !info.ConnectedAt.IsZero() {
 			data.Duration = int64(time.Since(info.ConnectedAt).Seconds())
 			if stats, err := conn.Stats(); err == nil {
 				data.RxBytes = stats.RxBytes
@@ -598,7 +741,15 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 			data.ForwardedPort = info.ForwardedPort
 			data.ForwardedProto = info.ForwardedProto
 		}
+		if info.LastError != nil {
+			data.LastError = info.LastError.Error()
+		}
 		data.Protocol = conn.Protocol()
+	case lastError != "":
+		// The last connect attempt failed before a Connection object was
+		// published. Surface the real reason instead of Disconnected.
+		data.State = "Error"
+		data.LastError = lastError
 	}
 
 	return &ipc.Response{OK: true, Data: ipc.MarshalData(data)}
@@ -624,65 +775,206 @@ func (d *Daemon) isConnectSuperseded(gen uint64) bool {
 func (d *Daemon) cmdConnect(params json.RawMessage) *ipc.Response {
 	var p ipc.ConnectParams
 	if err := json.Unmarshal(params, &p); err != nil {
-		return &ipc.Response{OK: false, Error: fmt.Sprintf("invalid params: %v", err)}
+		return &ipc.Response{
+			OK:    false,
+			Code:  ipc.CodeInvalidParams,
+			Error: fmt.Sprintf("invalid params: %v", err),
+		}
 	}
 
 	d.mu.RLock()
 	servers := d.serverList
+	authenticated := d.client.IsAuthenticated()
 	d.mu.RUnlock()
 
-	if len(servers) == 0 {
-		return &ipc.Response{OK: false, Error: "no servers loaded (not authenticated?)"}
+	if !authenticated {
+		return &ipc.Response{
+			OK:    false,
+			Code:  ipc.CodeNotAuthenticated,
+			Error: "not authenticated",
+		}
 	}
+	if len(servers) == 0 {
+		return &ipc.Response{
+			OK:    false,
+			Code:  ipc.CodeNoServers,
+			Error: "no servers loaded",
+		}
+	}
+
+	// Apply named profile + saved preferred countries before server selection.
+	profileName := p.Profile
+	// Resolve server selection on a private snapshot; never mutate shared
+	// d.cfg here. Concurrent connect requests must not race on Reload/
+	// ApplyProfile. doConnect reloads + applies the profile again under
+	// connectMu before bringing the tunnel up.
+	d.cfgMu.RLock()
+	if profileName == "" {
+		profileName = d.cfg.DefaultProfile
+	}
+	sel := *d.cfg
+	d.cfgMu.RUnlock()
+	sel.Reload()
+	applyProfile(&sel, profileName)
 
 	// Find the requested server
 	var server *api.LogicalServer
 	if p.Server == "fastest" || p.Server == "" {
-		server = api.FindFastestServer(servers, api.ServerFilter{OnlineOnly: true}, d.userTier())
+		server = findServerWithPreferences(servers, profileFilter(&sel, profileName, api.ServerFilter{OnlineOnly: true}), d.userTier(), preferredCountries(&sel))
 	} else {
 		server = api.FindServerByName(servers, p.Server)
 		if server == nil {
-			// Try as country code
-			server = api.FindFastestServer(servers, api.ServerFilter{
-				Country: p.Server, OnlineOnly: true,
-			}, d.userTier())
+			// Try as country code / profile conditions
+			server = findServerWithPreferences(servers, profileFilter(&sel, profileName, api.ServerFilter{Country: p.Server, OnlineOnly: true}), d.userTier(), preferredCountries(&sel))
 		}
 	}
 
 	if server == nil {
-		return &ipc.Response{OK: false, Error: fmt.Sprintf("server not found: %s", p.Server)}
+		return &ipc.Response{
+			OK:    false,
+			Code:  ipc.CodeInvalidParams,
+			Error: fmt.Sprintf("server not found: %s", p.Server),
+		}
 	}
 
 	protocol := p.Protocol
 	if protocol == "" {
-		protocol = d.cfg.Connection.Protocol
+		protocol = sel.Connection.Protocol
 	}
 
 	gen := d.nextConnectGen()
 
+	d.mu.Lock()
+	d.connectInFlight = true
+	d.connectingServer = server.Name
+	d.connectingCountry = server.ExitCountry
+	d.connectingEntry = server.EntryCountry
+	d.lastError = ""
+	d.mu.Unlock()
+
 	// Connect in background, return immediately. The doConnect context
 	// is derived from d.ctx so daemon shutdown or disconnect cancels it.
-	log.Printf("Connecting to %s (%s)...", server.Name, server.ExitCountry)
+	log.Printf("Connecting to %s (%s) profile=%s...", server.Name, server.ExitCountry, profileName)
 	go func() {
-		if err := d.doConnect(server, protocol, gen); err != nil {
-			if errors.Is(err, context.Canceled) {
-				return
+		err := d.doConnect(server, protocol, gen, profileName)
+
+		// Only the attempt that still owns the current generation may
+		// clear or publish state; a superseded connect must not stomp a
+		// newer request.
+		d.mu.Lock()
+		owned := d.connectGen == gen
+		if owned {
+			d.connectInFlight = false
+			d.connectingServer = ""
+			d.connectingCountry = ""
+			d.connectingEntry = ""
+			if err != nil && !errors.Is(err, context.Canceled) {
+				d.lastError = err.Error()
 			}
-			log.Printf("Connect failed: %v", err)
-			d.broadcast(&ipc.Event{
-				Type: "state-changed",
-				Data: ipc.MarshalData(ipc.StateChangedData{
-					State: "error",
-					Error: err.Error(),
-				}),
-			})
 		}
+		d.mu.Unlock()
+
+		if err == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		log.Printf("Connect failed: %v", err)
+		d.broadcast(&ipc.Event{
+			Type: "state-changed",
+			Data: ipc.MarshalData(ipc.StateChangedData{
+				State: "Error",
+				Error: err.Error(),
+			}),
+		})
 	}()
 
-	return &ipc.Response{OK: true}
+	return &ipc.Response{OK: true, Data: ipc.MarshalData(ipc.ConnectAck{
+		Action:       "connect",
+		State:        "Connecting",
+		Server:       server.Name,
+		Country:      server.ExitCountry,
+		EntryCountry: server.EntryCountry,
+		Protocol:     protocol,
+	})}
 }
 
-func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint64) error {
+func applyProfile(cfg *config.Config, name string) {
+	cfg.ApplyProfile(name)
+}
+
+func profileFilter(cfg *config.Config, name string, base api.ServerFilter) api.ServerFilter {
+	filter := base
+	if name == "" {
+		return filter
+	}
+	profile, ok := cfg.Profiles[name]
+	if !ok {
+		return filter
+	}
+	pf := profile.Filters
+	if pf.Country != "" && filter.Country == "" {
+		filter.Country = pf.Country
+	} else if profile.Country != "" && filter.Country == "" {
+		filter.Country = profile.Country
+	}
+	if pf.MinTier != 0 {
+		filter.MinTier = pf.MinTier
+	}
+	if pf.MaxTier != 0 {
+		filter.MaxTier = pf.MaxTier
+	}
+	if pf.Features != 0 {
+		filter.Features = pf.Features
+	}
+	if pf.ExcludeFeatures != 0 {
+		filter.ExcludeFeatures = pf.ExcludeFeatures
+	}
+	filter.OnlineOnly = filter.OnlineOnly || pf.OnlineOnly
+	filter.FreeOnly = filter.FreeOnly || pf.FreeOnly
+	filter.SecureCore = filter.SecureCore || pf.SecureCore
+	filter.P2P = filter.P2P || pf.P2P
+	filter.Tor = filter.Tor || pf.Tor
+	filter.Streaming = filter.Streaming || pf.Streaming
+	if pf.SearchQuery != "" {
+		filter.SearchQuery = pf.SearchQuery
+	}
+	if pf.ExcludeName != "" {
+		filter.ExcludeName = pf.ExcludeName
+	}
+	return filter
+}
+
+func preferredCountries(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	out := make([]string, 0, len(cfg.Server.PreferredCountries)+1)
+	seen := map[string]bool{}
+	for _, country := range cfg.Server.PreferredCountries {
+		if country != "" && !seen[country] {
+			out = append(out, country)
+			seen[country] = true
+		}
+	}
+	if cfg.Server.DefaultCountry != "" && !seen[cfg.Server.DefaultCountry] {
+		out = append(out, cfg.Server.DefaultCountry)
+	}
+	return out
+}
+
+func findServerWithPreferences(servers []api.LogicalServer, filter api.ServerFilter, userTier int, preferred []string) *api.LogicalServer {
+	if len(preferred) > 0 && filter.Country == "" {
+		for _, country := range preferred {
+			f := filter
+			f.Country = country
+			if server := api.FindFastestServer(servers, f, userTier); server != nil {
+				return server
+			}
+		}
+	}
+	return api.FindFastestServer(servers, filter, userTier)
+}
+
+func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint64, profileName string) error {
 	if d.isConnectSuperseded(gen) {
 		return context.Canceled
 	}
@@ -721,8 +1013,22 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint6
 	}
 
 	// Reload config so we pick up any settings the TUI changed
-	// (kill switch, netshield, etc.) since the daemon started.
+	// (kill switch, netshield, etc.) since the daemon started. Keep the
+	// long connect path on a private snapshot so a concurrent settings
+	// reload cannot race us.
+	d.cfgMu.Lock()
 	d.cfg.Reload()
+	if profileName == "" {
+		profileName = d.cfg.DefaultProfile
+	}
+	applyProfile(d.cfg, profileName)
+	// Recompute after applyProfile so a profile's `protocol` takes effect
+	// unless the caller passed an explicit protocol (which wins).
+	if protocol == "" {
+		protocol = d.cfg.Connection.Protocol
+	}
+	cfg := *d.cfg
+	d.cfgMu.Unlock()
 
 	dnsBackend, err := network.DetectBackend()
 	if err != nil {
@@ -735,10 +1041,10 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint6
 	}
 
 	certFeatures := api.CertificateFeatures{
-		NetShieldLevel: d.cfg.Features.NetShield,
-		SplitTCP:       d.cfg.Features.VPNAccelerator,
-		RandomNAT:      !d.cfg.Features.ModerateNAT,
-		PortForwarding: d.cfg.Features.PortForwarding,
+		NetShieldLevel: cfg.Features.NetShield,
+		SplitTCP:       cfg.Features.VPNAccelerator,
+		RandomNAT:      !cfg.Features.ModerateNAT,
+		PortForwarding: cfg.Features.PortForwarding,
 	}
 
 	cert, err := d.client.RequestCert(ctx, kp, certFeatures)
@@ -754,18 +1060,34 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint6
 	}
 
 	conn := vpn.NewConnection(d.client, dnsBackend)
-	conn.EnableReconnect(d.cfg.Connection.Reconnect)
+	conn.EnableReconnect(cfg.Connection.Reconnect)
 
 	// Wire up event broadcasting
 	conn.OnStateChange(func(state vpn.State) {
+		payload := ipc.StateChangedData{
+			State:        state.String(),
+			Server:       server.Name,
+			Country:      server.ExitCountry,
+			EntryCountry: server.EntryCountry,
+		}
+		switch state {
+		case vpn.StateConnected:
+			// A successful (re)connect clears any previous failure so
+			// status stops reporting a stale Error.
+			d.mu.Lock()
+			d.lastError = ""
+			d.mu.Unlock()
+		case vpn.StateError:
+			if info := conn.Info(); info.LastError != nil {
+				payload.Error = info.LastError.Error()
+				d.mu.Lock()
+				d.lastError = payload.Error
+				d.mu.Unlock()
+			}
+		}
 		d.broadcast(&ipc.Event{
 			Type: "state-changed",
-			Data: ipc.MarshalData(ipc.StateChangedData{
-				State:        state.String(),
-				Server:       server.Name,
-				Country:      server.ExitCountry,
-				EntryCountry: server.EntryCountry,
-			}),
+			Data: ipc.MarshalData(payload),
 		})
 	})
 	conn.OnLog(func(msg string) {
@@ -785,7 +1107,7 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint6
 		}),
 	})
 
-	if err := conn.Connect(ctx, server, kp, cert, certFeatures, d.cfg.Connection.KillSwitch, protocol, d.cfg.DNS.CustomDNS); err != nil {
+	if err := conn.Connect(ctx, server, kp, cert, certFeatures, cfg.Connection.KillSwitch, protocol, cfg.DNS.CustomDNS); err != nil {
 		if ctx.Err() != nil {
 			_ = conn.Disconnect()
 			return context.Canceled
@@ -802,7 +1124,7 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint6
 
 	// F-11 regression guard: after a successful connect, if the user
 	// wanted a kill switch, verify it's actually loaded in the kernel.
-	if d.cfg.Connection.KillSwitch {
+	if cfg.Connection.KillSwitch {
 		if err := vpn.VerifyKillSwitch(); err != nil {
 			log.Printf("Kill switch verification failed after connect: %v — tearing down", err)
 			conn.Disconnect()
@@ -817,16 +1139,23 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint6
 		return context.Canceled
 	}
 	d.conn = conn
+	d.connectInFlight = false
+	d.connectingServer = ""
+	d.connectingCountry = ""
+	d.connectingEntry = ""
+	d.lastError = ""
 	d.startStatsBroadcasterLocked(conn)
 	d.mu.Unlock()
 
 	// Reload config from disk before saving so we don't clobber settings
 	// changed by the TUI (e.g., kill switch, protocol) with stale values.
+	d.cfgMu.Lock()
 	d.cfg.Reload()
 	d.cfg.Server.LastServer = server.Name
 	d.cfg.Server.LastCountry = server.ExitCountry
 	d.cfg.AddHistory(server.Name)
 	d.cfg.Save()
+	d.cfgMu.Unlock()
 
 	return nil
 }
@@ -843,22 +1172,43 @@ func (d *Daemon) cmdDisconnect() *ipc.Response {
 	d.stopStatsBroadcasterLocked()
 	conn := d.conn
 	d.conn = nil
+	d.connectInFlight = false
+	d.connectingServer = ""
+	d.connectingCountry = ""
+	d.connectingEntry = ""
+	d.lastError = ""
 	d.mu.Unlock()
 
+	ack := ipc.DisconnectAck{Action: "disconnect", State: "Disconnected"}
+
 	if conn == nil {
-		return &ipc.Response{OK: true}
+		return &ipc.Response{OK: true, Data: ipc.MarshalData(ack)}
 	}
 
 	if err := conn.Disconnect(); err != nil {
-		return &ipc.Response{OK: false, Error: err.Error()}
+		// The tunnel may be half-torn-down. Record the failure so a
+		// polling status shows Error with the real reason instead of a
+		// clean Disconnected.
+		d.mu.Lock()
+		d.lastError = err.Error()
+		d.mu.Unlock()
+		return &ipc.Response{
+			OK:    false,
+			Code:  ipc.CodeDisconnectFailed,
+			Error: err.Error(),
+		}
 	}
-	return &ipc.Response{OK: true}
+	return &ipc.Response{OK: true, Data: ipc.MarshalData(ack)}
 }
 
 func (d *Daemon) cmdLogin(params json.RawMessage) *ipc.Response {
 	var p ipc.LoginParams
 	if err := json.Unmarshal(params, &p); err != nil {
-		return &ipc.Response{OK: false, Error: fmt.Sprintf("invalid params: %v", err)}
+		return &ipc.Response{
+			OK:    false,
+			Code:  ipc.CodeInvalidParams,
+			Error: fmt.Sprintf("invalid params: %v", err),
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(d.ctx, 30*time.Second)
@@ -866,15 +1216,27 @@ func (d *Daemon) cmdLogin(params json.RawMessage) *ipc.Response {
 
 	authResp, err := d.client.Login(ctx, p.Username, p.Password)
 	if err != nil {
-		return &ipc.Response{OK: false, Error: err.Error()}
+		return &ipc.Response{
+			OK:    false,
+			Code:  ipc.CodeLoginRequired,
+			Error: err.Error(),
+		}
 	}
 
 	if api.Needs2FA(authResp) {
 		if p.TwoFA == "" {
-			return &ipc.Response{OK: false, Error: "2fa_required"}
+			return &ipc.Response{
+				OK:    false,
+				Code:  ipc.CodeTwoFARequired,
+				Error: "2fa_required",
+			}
 		}
 		if err := d.client.Submit2FA(ctx, p.TwoFA); err != nil {
-			return &ipc.Response{OK: false, Error: err.Error()}
+			return &ipc.Response{
+				OK:    false,
+				Code:  ipc.CodeTwoFARequired,
+				Error: err.Error(),
+			}
 		}
 	}
 
@@ -885,15 +1247,24 @@ func (d *Daemon) cmdLogin(params json.RawMessage) *ipc.Response {
 	// Load VPN info and servers
 	d.noteInitResult(d.initSession())
 
+	d.mu.Lock()
+	d.lastError = ""
+	d.mu.Unlock()
+
 	return &ipc.Response{OK: true}
 }
 
 func (d *Daemon) cmdServers() *ipc.Response {
 	d.mu.RLock()
 	servers := d.serverList
+	authenticated := d.client.IsAuthenticated()
 	d.mu.RUnlock()
 
-	filtered := api.FilterServers(servers, api.ServerFilter{OnlineOnly: true}, d.userTier())
+	// Return every server the account can access, including offline ones.
+	// Clients decide whether to show offline entries (the TUI and the
+	// default pvpnctl view both keep online-only). Pre-filtering here made
+	// an explicit --all / --online-only distinction impossible.
+	filtered := api.FilterServers(servers, api.ServerFilter{}, d.userTier())
 
 	entries := make([]ipc.ServerEntry, 0, len(filtered))
 	for _, s := range filtered {
@@ -904,11 +1275,15 @@ func (d *Daemon) cmdServers() *ipc.Response {
 			Load:     s.Load,
 			Tier:     s.Tier,
 			Features: s.Features,
-			Online:   true,
+			Online:   s.IsOnline(),
 		})
 	}
 
-	return &ipc.Response{OK: true, Data: ipc.MarshalData(ipc.ServersData{Servers: entries})}
+	return &ipc.Response{OK: true, Data: ipc.MarshalData(ipc.ServersData{
+		Servers:       entries,
+		Authenticated: &authenticated,
+		Total:         len(entries),
+	})}
 }
 
 func (d *Daemon) cmdLogout() *ipc.Response {
@@ -922,6 +1297,11 @@ func (d *Daemon) cmdLogout() *ipc.Response {
 	d.stopStatsBroadcasterLocked()
 	conn := d.conn
 	d.conn = nil
+	d.connectInFlight = false
+	d.connectingServer = ""
+	d.connectingCountry = ""
+	d.connectingEntry = ""
+	d.lastError = ""
 	d.client.SetSession("", "", "")
 	d.vpnInfo = nil
 	d.serverList = nil
@@ -947,9 +1327,11 @@ func (d *Daemon) cmdLogout() *ipc.Response {
 func (d *Daemon) cmdSettings(params json.RawMessage) *ipc.Response {
 	// Reload config from disk to pick up TUI changes, then apply any
 	// settings that can take effect on a live connection.
+	d.cfgMu.Lock()
 	oldKS := d.cfg.Connection.KillSwitch
 	d.cfg.Reload()
 	newKS := d.cfg.Connection.KillSwitch
+	d.cfgMu.Unlock()
 
 	// Apply kill switch change to the live connection immediately
 	if oldKS != newKS {
@@ -965,7 +1347,10 @@ func (d *Daemon) cmdSettings(params json.RawMessage) *ipc.Response {
 		}
 	}
 
-	return &ipc.Response{OK: true, Data: ipc.MarshalData(d.cfg)}
+	d.cfgMu.RLock()
+	data := ipc.MarshalData(d.cfg)
+	d.cfgMu.RUnlock()
+	return &ipc.Response{OK: true, Data: data}
 }
 
 func (d *Daemon) userTier() int {
@@ -1089,7 +1474,7 @@ func (d *Daemon) retryInitSessionIfStuck() {
 		d.mu.RLock()
 		recovered := len(d.serverList) > 0 && d.conn == nil
 		d.mu.RUnlock()
-		if recovered && d.cfg.Connection.AutoConnect {
+		if recovered && d.autoConnectEnabled() {
 			go d.doAutoConnect()
 		}
 	}()
@@ -1129,7 +1514,7 @@ func (d *Daemon) stopStatsBroadcasterLocked() {
 }
 
 func (d *Daemon) broadcastStats(ctx context.Context, conn *vpn.Connection) {
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(statsBroadcastInterval)
 	defer ticker.Stop()
 
 	for {

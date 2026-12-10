@@ -49,11 +49,15 @@ const (
 // stay at or above the newest proton-vpn-gtk-app release. It is a var rather
 // than a const so PVPN_APPVERSION can override it without rebuilding the
 // binary when Proton raises the floor again.
-var AppVersion = envOverride("linux-vpn@4.19.0", "PVPN_APPVERSION")
+// Verified against the live API on 2026-12-10: linux-vpn@5.1.0 is
+// rejected (5003) and linux-vpn@5.2.0 is accepted, for both headers
+// bumped together. 6.0.0 also accepted and gives headroom before the
+// next floor raise.
+var AppVersion = envOverride("linux-vpn@6.0.0", "PVPN_APPVERSION")
 
 // UserAgent carries the same version for the server-side switchboard; the
 // two must be bumped together. PVPN_USERAGENT overrides it.
-var UserAgent = envOverride("ProtonVPN/4.19.0 (Linux; go-pvpn)", "PVPN_USERAGENT")
+var UserAgent = envOverride("ProtonVPN/6.0.0 (Linux; go-pvpn)", "PVPN_USERAGENT")
 
 // envOverride returns defaultValue unless key names a non-empty env var.
 func envOverride(defaultValue string, key string) string {

@@ -14,6 +14,19 @@ import (
 const (
 	SocketPath = "/run/pvpn/pvpn.sock"
 
+	// Stable, machine-readable error codes carried in Response.Code.
+	// Clients should branch on these instead of parsing Response.Error.
+	CodeDaemonUnavailable = "daemon_unavailable"
+	CodeNotAuthenticated  = "not_authenticated"
+	CodeLoginRequired     = "login_required"
+	CodeTwoFARequired     = "two_fa_required"
+	CodeNoServers         = "no_servers"
+	CodeConnectFailed     = "connect_failed"
+	CodeDisconnectFailed  = "disconnect_failed"
+	CodeInvalidParams     = "invalid_params"
+	CodeUnknownCommand    = "unknown_command"
+	CodeRuntimeError      = "runtime_error"
+
 	// MaxRequestBytes bounds incoming client->daemon IPC requests so a client
 	// cannot exhaust daemon memory with an unterminated or oversized line.
 	MaxRequestBytes = 64 * 1024 // 64 KiB
@@ -36,6 +49,34 @@ type Response struct {
 	OK    bool            `json:"ok"`
 	Data  json.RawMessage `json:"data,omitempty"`
 	Error string          `json:"error,omitempty"`
+	// Code is a stable machine-readable error identifier (see Code*).
+	// Empty on older daemons; clients must fall back to Error.
+	Code string `json:"code,omitempty"`
+}
+
+// ProtocolError is returned by the IPC client when the daemon answers
+// with OK=false. It preserves the daemon's stable Code so callers can
+// branch without parsing the human-readable message.
+type ProtocolError struct {
+	Code    string
+	Message string
+}
+
+func (e *ProtocolError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return e.Code
+}
+
+// ErrorCode returns the stable code carried by a ProtocolError, or ""
+// when err did not originate from the daemon.
+func ErrorCode(err error) string {
+	var pe *ProtocolError
+	if errors.As(err, &pe) {
+		return pe.Code
+	}
+	return ""
 }
 
 // Event is a push notification from daemon to client.
@@ -55,6 +96,7 @@ type LoginParams struct {
 type ConnectParams struct {
 	Server   string `json:"server"`             // server name, country code, or "fastest"
 	Protocol string `json:"protocol,omitempty"` // "smart", "wireguard", "stealth"
+	Profile  string `json:"profile,omitempty"`  // named config profile; empty uses default_profile
 }
 
 type SettingsSetParams struct {
@@ -82,6 +124,40 @@ type StatusData struct {
 	ForwardedProto string `json:"forwarded_proto,omitempty"`
 	Username       string `json:"username,omitempty"`
 	PlanName       string `json:"plan_name,omitempty"`
+	// Appended fields keep the existing wire order stable for the
+	// golden protocol tests. All are optional and omitted when empty.
+	City        string `json:"city,omitempty"`
+	ConnectedAt string `json:"connected_at,omitempty"` // RFC3339 UTC
+	LastError   string `json:"last_error,omitempty"`
+}
+
+// ConnectAck is returned by the daemon as soon as a connect request has
+// been accepted. The tunnel is brought up asynchronously; callers should
+// poll "status" (or subscribe to events) for the final state.
+type ConnectAck struct {
+	Action       string `json:"action"`
+	State        string `json:"state"`
+	Server       string `json:"server"`
+	Country      string `json:"country,omitempty"`
+	EntryCountry string `json:"entry_country,omitempty"`
+	Protocol     string `json:"protocol,omitempty"`
+}
+
+// DisconnectAck is returned by the daemon after a disconnect request
+// has been processed.
+type DisconnectAck struct {
+	Action string `json:"action"`
+	State  string `json:"state"`
+}
+
+// DaemonInfo describes the daemon process and its live configuration.
+type DaemonInfo struct {
+	SocketPath    string `json:"socket_path"`
+	Reachable     bool   `json:"reachable"`
+	Authenticated bool   `json:"authenticated"`
+	KillSwitch    bool   `json:"killswitch"`
+	UptimeSec     int64  `json:"uptime_sec"`
+	Version       string `json:"version,omitempty"`
 }
 
 type ServerEntry struct {
@@ -96,6 +172,13 @@ type ServerEntry struct {
 
 type ServersData struct {
 	Servers []ServerEntry `json:"servers"`
+	// Authenticated reports whether the daemon has a session. It is a
+	// pointer so older daemons that do not send the field can be told
+	// apart from a daemon that explicitly says "no session".
+	Authenticated *bool `json:"authenticated,omitempty"`
+	// Total is the number of servers returned before any client-side
+	// filtering or limiting.
+	Total int `json:"total"`
 }
 
 // --- Event data types ---

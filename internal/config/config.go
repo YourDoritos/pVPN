@@ -13,6 +13,9 @@ type Config struct {
 	Features   FeaturesConfig   `toml:"features"`
 	Server     ServerConfig     `toml:"server"`
 	DNS        DNSConfig        `toml:"dns"`
+	// Profiles are named conditions/preferences applied to one connection.
+	DefaultProfile string             `toml:"default_profile"`
+	Profiles       map[string]Profile `toml:"profiles"`
 }
 
 type ConnectionConfig struct {
@@ -42,6 +45,8 @@ type ServerConfig struct {
 	FilterStreaming  bool `toml:"filter_streaming"`
 	FilterSecureCore bool `toml:"filter_secure_core"`
 	FilterP2P        bool `toml:"filter_p2p"`
+	// PreferredCountries ordered fallback list for best-server selection.
+	PreferredCountries []string `toml:"preferred_countries"`
 }
 
 // AddHistory adds a server to the connection history (most recent first, max 10).
@@ -80,8 +85,9 @@ func DefaultConfig() *Config {
 			ModerateNAT:    false,
 			PortForwarding: false,
 		},
-		Server: ServerConfig{},
-		DNS:    DNSConfig{},
+		Server:   ServerConfig{},
+		DNS:      DNSConfig{},
+		Profiles: map[string]Profile{},
 	}
 }
 

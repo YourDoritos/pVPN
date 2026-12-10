@@ -12,7 +12,8 @@ type LoginSuccessMsg struct {
 }
 
 type ConnectRequestMsg struct {
-	Server *api.LogicalServer
+	Server  *api.LogicalServer
+	Profile string
 }
 
 type ConnectedMsg struct {

@@ -2,10 +2,22 @@ package ipc
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 )
+
+// ErrUnavailable marks transport failures where the daemon cannot be
+// reached or the connection was lost. Callers should treat these as
+// "daemon unavailable" rather than a command-level error.
+var ErrUnavailable = errors.New("daemon unavailable")
+
+// IsUnavailable reports whether err is a daemon transport failure.
+func IsUnavailable(err error) bool {
+	return errors.Is(err, ErrUnavailable)
+}
 
 // Client connects to the pvpnd daemon via Unix socket.
 type Client struct {
@@ -18,12 +30,39 @@ type Client struct {
 
 	// EventHandler is called for push events from the daemon.
 	// Called from a background goroutine — must be safe for concurrent use.
+	// Set it with SetEventHandler before events start arriving.
+	eventMu      sync.RWMutex
 	EventHandler func(*Event)
+}
+
+// SetEventHandler installs the push-event callback. The read loop is
+// already running when Dial returns, so plain field assignment would race
+// with event delivery.
+func (c *Client) SetEventHandler(fn func(*Event)) {
+	c.eventMu.Lock()
+	c.EventHandler = fn
+	c.eventMu.Unlock()
+}
+
+func (c *Client) eventHandler() func(*Event) {
+	c.eventMu.RLock()
+	fn := c.EventHandler
+	c.eventMu.RUnlock()
+	return fn
+}
+
+// DefaultSocketPath returns the socket path used by Dial. PVPN_SOCKET
+// overrides it, matching pvpnd's own environment handling.
+func DefaultSocketPath() string {
+	if p := os.Getenv("PVPN_SOCKET"); p != "" {
+		return p
+	}
+	return SocketPath
 }
 
 // Dial connects to the daemon.
 func Dial() (*Client, error) {
-	return DialPath(SocketPath)
+	return DialPath(DefaultSocketPath())
 }
 
 // DialPath connects to the daemon at a custom socket path.
@@ -71,8 +110,8 @@ func (c *Client) readLoop() {
 		// Try as event
 		var evt Event
 		if json.Unmarshal(line, &evt) == nil && evt.Type != "" {
-			if c.EventHandler != nil {
-				c.EventHandler(&evt)
+			if fn := c.eventHandler(); fn != nil {
+				fn(&evt)
 			}
 			continue
 		}
@@ -100,18 +139,32 @@ func (c *Client) Do(command string, params interface{}) (*Response, error) {
 
 	req := &Request{Command: command, Params: rawParams}
 	if err := c.conn.SendRequest(req); err != nil {
-		return nil, fmt.Errorf("send request: %w", err)
+		return nil, fmt.Errorf("%w: send request: %v", ErrUnavailable, err)
 	}
 
 	select {
 	case resp := <-c.respCh:
 		if resp == nil {
-			return nil, fmt.Errorf("connection closed")
+			return nil, fmt.Errorf("%w: connection closed", ErrUnavailable)
 		}
 		return resp, nil
 	case <-c.doneCh:
-		return nil, fmt.Errorf("connection closed")
+		return nil, fmt.Errorf("%w: connection closed", ErrUnavailable)
 	}
+}
+
+// Done is closed when the connection to the daemon is lost. Long-running
+// consumers (watch) use it to terminate instead of polling.
+func (c *Client) Done() <-chan struct{} { return c.doneCh }
+
+// respError converts a failed daemon response into a ProtocolError,
+// defaulting an unlabelled error to runtime_error.
+func respError(resp *Response) error {
+	code := resp.Code
+	if code == "" {
+		code = CodeRuntimeError
+	}
+	return &ProtocolError{Code: code, Message: resp.Error}
 }
 
 func (c *Client) Status() (*StatusData, error) {
@@ -120,7 +173,7 @@ func (c *Client) Status() (*StatusData, error) {
 		return nil, err
 	}
 	if !resp.OK {
-		return nil, fmt.Errorf("status: %s", resp.Error)
+		return nil, respError(resp)
 	}
 	var data StatusData
 	if err := json.Unmarshal(resp.Data, &data); err != nil {
@@ -130,25 +183,56 @@ func (c *Client) Status() (*StatusData, error) {
 }
 
 func (c *Client) Connect(server, protocol string) error {
-	resp, err := c.Do("connect", ConnectParams{Server: server, Protocol: protocol})
+	return c.ConnectWithProfile(server, protocol, "")
+}
+
+func (c *Client) ConnectWithProfile(server, protocol, profile string) error {
+	_, err := c.ConnectWithProfileAck(server, protocol, profile)
+	return err
+}
+
+// ConnectWithProfileAck sends a connect request and returns the daemon's
+// acceptance acknowledgement. The tunnel is established asynchronously.
+func (c *Client) ConnectWithProfileAck(server, protocol, profile string) (*ConnectAck, error) {
+	resp, err := c.Do("connect", ConnectParams{Server: server, Protocol: protocol, Profile: profile})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !resp.OK {
-		return fmt.Errorf("%s", resp.Error)
+		return nil, respError(resp)
 	}
-	return nil
+	var ack ConnectAck
+	if len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, &ack); err != nil {
+			return nil, fmt.Errorf("unmarshal connect ack: %w", err)
+		}
+	}
+	return &ack, nil
 }
 
 func (c *Client) Disconnect() error {
+	_, err := c.DisconnectAck()
+	return err
+}
+
+// DisconnectAck processes a disconnect and returns the daemon's
+// acknowledgement. Older daemons reply without a data payload, in which
+// case the acknowledgement is empty and the caller supplies defaults.
+func (c *Client) DisconnectAck() (*DisconnectAck, error) {
 	resp, err := c.Do("disconnect", nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !resp.OK {
-		return fmt.Errorf("%s", resp.Error)
+		return nil, respError(resp)
 	}
-	return nil
+	var ack DisconnectAck
+	if len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, &ack); err != nil {
+			return nil, fmt.Errorf("unmarshal disconnect ack: %w", err)
+		}
+	}
+	return &ack, nil
 }
 
 func (c *Client) Login(username, password, twoFA string) error {
@@ -157,7 +241,7 @@ func (c *Client) Login(username, password, twoFA string) error {
 		return err
 	}
 	if !resp.OK {
-		return fmt.Errorf("%s", resp.Error)
+		return respError(resp)
 	}
 	return nil
 }
@@ -168,11 +252,27 @@ func (c *Client) Servers() (*ServersData, error) {
 		return nil, err
 	}
 	if !resp.OK {
-		return nil, fmt.Errorf("%s", resp.Error)
+		return nil, respError(resp)
 	}
 	var data ServersData
 	if err := json.Unmarshal(resp.Data, &data); err != nil {
 		return nil, fmt.Errorf("unmarshal servers: %w", err)
+	}
+	return &data, nil
+}
+
+// DaemonInfo asks the daemon for its process and configuration details.
+func (c *Client) DaemonInfo() (*DaemonInfo, error) {
+	resp, err := c.Do("daemon-info", nil)
+	if err != nil {
+		return nil, err
+	}
+	if !resp.OK {
+		return nil, respError(resp)
+	}
+	var data DaemonInfo
+	if err := json.Unmarshal(resp.Data, &data); err != nil {
+		return nil, fmt.Errorf("unmarshal daemon info: %w", err)
 	}
 	return &data, nil
 }
@@ -189,7 +289,7 @@ func (c *Client) Logout() error {
 		return err
 	}
 	if !resp.OK {
-		return fmt.Errorf("%s", resp.Error)
+		return respError(resp)
 	}
 	return nil
 }

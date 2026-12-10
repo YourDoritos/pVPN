@@ -351,16 +351,26 @@ func (m ServersModel) updateGrid(msg tea.KeyMsg, cfg *config.Config) (ServersMod
 			entry := m.grid[m.gridCursor]
 			m.lastCountry = entry.country
 			server := entry.server
-			return m, func() tea.Msg { return ConnectRequestMsg{Server: &server} }
+			return m, func() tea.Msg { return ConnectRequestMsg{Server: &server, Profile: connectProfile(cfg)} }
 		}
 	case "Q":
 		server := m.quickConnectServer()
 		if server != nil {
 			s := *server
-			return m, func() tea.Msg { return ConnectRequestMsg{Server: &s} }
+			return m, func() tea.Msg { return ConnectRequestMsg{Server: &s, Profile: connectProfile(cfg)} }
 		}
 	}
 	return m, nil
+}
+
+// connectProfile returns the profile name to attach to a connect request.
+// Empty means no per-connection override; the daemon applies
+// default_profile itself, but emitting it keeps the request explicit.
+func connectProfile(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	return cfg.DefaultProfile
 }
 
 func (m ServersModel) updateServerList(msg tea.KeyMsg, cfg *config.Config) (ServersModel, tea.Cmd) {
@@ -407,19 +417,19 @@ func (m ServersModel) updateServerList(msg tea.KeyMsg, cfg *config.Config) (Serv
 		if len(m.filtered) > 0 && m.serverIdx < len(m.filtered) {
 			server := m.filtered[m.serverIdx]
 			m.lastCountry = server.ExitCountry
-			return m, func() tea.Msg { return ConnectRequestMsg{Server: &server} }
+			return m, func() tea.Msg { return ConnectRequestMsg{Server: &server, Profile: connectProfile(cfg)} }
 		}
 	case "q":
 		if len(m.filtered) > 0 {
 			server := m.filtered[0]
 			m.lastCountry = server.ExitCountry
-			return m, func() tea.Msg { return ConnectRequestMsg{Server: &server} }
+			return m, func() tea.Msg { return ConnectRequestMsg{Server: &server, Profile: connectProfile(cfg)} }
 		}
 	case "Q":
 		server := m.quickConnectServer()
 		if server != nil {
 			s := *server
-			return m, func() tea.Msg { return ConnectRequestMsg{Server: &s} }
+			return m, func() tea.Msg { return ConnectRequestMsg{Server: &s, Profile: connectProfile(cfg)} }
 		}
 	}
 	return m, nil

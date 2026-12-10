@@ -328,9 +328,15 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.servers.SetVPNState("connecting")
 		a.servers.SetConnectedServer(msg.Server.Name)
 		if a.daemonMode {
-			return a, tea.Batch(a.connectDaemon(msg.Server), SpinnerTickCmd())
+			return a, tea.Batch(a.connectDaemon(msg.Server, msg.Profile), SpinnerTickCmd())
 		}
-		return a, tea.Batch(connectToServer(a.client, a.cfg, msg.Server), SpinnerTickCmd())
+		// Standalone mode applies the active profile locally; daemon
+		// mode applies it inside pvpnd.
+		profile := msg.Profile
+		if profile == "" && a.cfg != nil {
+			profile = a.cfg.DefaultProfile
+		}
+		return a, tea.Batch(connectToServer(a.client, a.cfg, msg.Server, profile), SpinnerTickCmd())
 
 	case ConnectedMsg:
 		a.conn = msg.Conn
@@ -532,9 +538,14 @@ func (a App) loadServers() tea.Cmd {
 	}
 }
 
-func connectToServer(client *api.Client, cfg *config.Config, server *api.LogicalServer) tea.Cmd {
+func connectToServer(client *api.Client, cfg *config.Config, server *api.LogicalServer, profile string) tea.Cmd {
 	return func() tea.Msg {
 		ctx := context.Background()
+
+		// Apply a named profile (connection + feature overrides). This is
+		// in-memory only; connectToServer reloads + re-saves base config
+		// at the end, so profile settings are not persisted.
+		cfg.ApplyProfile(profile)
 
 		dnsBackend, err := network.DetectBackend()
 		if err != nil {
@@ -581,11 +592,11 @@ func (a *App) startDaemonEvents() {
 	if a.daemonClient == nil {
 		return
 	}
-	a.daemonClient.EventHandler = func(evt *ipc.Event) {
+	a.daemonClient.SetEventHandler(func(evt *ipc.Event) {
 		if globalProgram != nil {
 			globalProgram.Send(daemonEventMsg{Event: evt})
 		}
-	}
+	})
 }
 
 func (a App) handleDaemonEvent(evt *ipc.Event) (tea.Model, tea.Cmd) {
@@ -623,7 +634,7 @@ func (a App) handleDaemonEvent(evt *ipc.Event) (tea.Model, tea.Cmd) {
 			a.servers.SetConnectedServer("")
 			a.view = ViewServers
 			return a, nil
-		case "error":
+		case "Error", "error":
 			a.status.SetError(fmt.Errorf("%s", data.Error))
 			return a, nil
 		}
@@ -660,11 +671,11 @@ func (a App) loadServersDaemon() tea.Cmd {
 	}
 }
 
-func (a App) connectDaemon(server *api.LogicalServer) tea.Cmd {
+func (a App) connectDaemon(server *api.LogicalServer, profile string) tea.Cmd {
 	dc := a.daemonClient
 	name := server.Name
 	return func() tea.Msg {
-		if err := dc.Connect(name, ""); err != nil {
+		if err := dc.ConnectWithProfile(name, "", profile); err != nil {
 			return connectErrorMsg{Err: err}
 		}
 		return nil // state changes come via events

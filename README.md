@@ -218,6 +218,277 @@ pvpnctl status
 pvpnctl disconnect
 ```
 
+### Scripting (JSON output)
+
+`pvpnctl` is designed to be consumed by scripts and status bars. Add
+`--json` (`-j`) globally or after the command — both forms are equivalent:
+
+```console
+$ pvpnctl --json status
+$ pvpnctl servers --json --country DE --limit 5
+$ pvpnctl status --json | jq -r '.data.state'
+```
+
+Under `--json`, **stdout contains exactly one JSON document** for one-shot
+commands (except `watch`, which streams NDJSON). Human-readable progress and
+diagnostics go to stderr, and no ANSI colour is emitted. `--no-color` is
+accepted and implied.
+
+Every document uses the same envelope:
+
+```json
+{
+  "schema_version": 1,
+  "ok": true,
+  "data": { }
+}
+```
+
+`ok` reports whether the command itself succeeded — it does **not** mean the
+VPN is connected. A failed command instead carries:
+
+```json
+{
+  "schema_version": 1,
+  "ok": false,
+  "error": { "code": "not_authenticated", "message": "not authenticated" }
+}
+```
+
+Missing optional values are always emitted as `null` (never as an empty
+string, and never by omitting the key). Counters such as `rx_bytes` default
+to `0`. Arrays are always arrays, never `null`.
+
+#### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| `0` | Command succeeded. `Disconnected`, `Connecting`, and `not_authenticated` are valid status *data*, not failures. |
+| `1` | Runtime failure (`connect_failed`, `disconnect_failed`, `no_servers`, …) |
+| `2` | Usage error (`invalid_params`, `unknown_command`, bad flags) |
+| `3` | Daemon unreachable or the IPC connection was lost (`daemon_unavailable`) |
+| `4` | Login required (`not_authenticated`, `login_required`, `two_fa_required`) |
+
+Stable `error.code` values: `daemon_unavailable`, `not_authenticated`,
+`login_required`, `two_fa_required`, `no_servers`, `connect_failed`,
+`disconnect_failed`, `invalid_params`, `unknown_command`, `runtime_error`.
+Branch on `code`, never on the human-readable `message`.
+
+#### `status --json`
+
+```json
+{
+  "schema_version": 1,
+  "ok": true,
+  "data": {
+    "state": "Connected",
+    "server": "DE#905",
+    "server_ip": "194.126.177.218",
+    "country": "DE",
+    "entry_country": null,
+    "city": "Frankfurt",
+    "protocol": "wireguard",
+    "duration_sec": 4984,
+    "connected_at": "2026-01-02T03:04:05Z",
+    "rx_bytes": 2252341248,
+    "tx_bytes": 134637158,
+    "handshake_epoch": 1767323045,
+    "forwarded_port": null,
+    "forwarded_proto": null,
+    "plan_name": "Proton Unlimited",
+    "username": "user@example.com",
+    "last_error": null
+  }
+}
+```
+
+`state` is one of `Connected`, `Connecting`, `Reconnecting`, `Disconnecting`,
+`Disconnected`, `Error`, or `not_authenticated`. `duration_sec` is numeric,
+traffic counters are integers, and `last_error` is set when `state` is
+`Error` (including a failed background connect or disconnect). Older daemons
+that do not send `connected_at` are handled by deriving an approximate value
+from `duration_sec`.
+
+#### `servers --json`
+
+```console
+$ pvpnctl servers --json --country DE --limit 2
+```
+
+```json
+{
+  "schema_version": 1,
+  "ok": true,
+  "data": {
+    "servers": [
+      {
+        "name": "DE#1",
+        "country": "DE",
+        "city": "Berlin",
+        "load": 22,
+        "tier": 0,
+        "features_mask": 12,
+        "features": ["p2p", "streaming"],
+        "online": true
+      }
+    ],
+    "count": 1,
+    "total": 1
+  }
+}
+```
+
+Filtering options: `--online-only` (default), `--all` (include offline),
+`--country <CC>` (or a positional country), `--limit <N>`, and feature
+filters `--p2p`, `--tor`, `--streaming`, `--secure-core`. With `--summary`,
+the result groups servers by country:
+
+```json
+{
+  "schema_version": 1,
+  "ok": true,
+  "data": {
+    "countries": [
+      { "code": "DE", "count": 12, "best_load": 22, "best_server": "DE#1", "cities": ["Berlin", "Frankfurt"] }
+    ],
+    "count": 1,
+    "total_servers": 12
+  }
+}
+```
+
+`features_mask` is Proton's raw bitmask; `features` decodes it into stable
+names (`secure_core`=1, `tor`=2, `p2p`=4, `streaming`=8, `ipv6`=16). Clients
+should prefer `features` and may keep the mask for forward compatibility.
+
+#### `connect` / `disconnect`
+
+`connect` returns as soon as the daemon **accepts** the request; it does not
+wait for the tunnel. The acknowledgement is:
+
+```json
+{
+  "schema_version": 1,
+  "ok": true,
+  "data": {
+    "action": "connect",
+    "state": "Connecting",
+    "server": "DE#1",
+    "country": "DE",
+    "entry_country": null,
+    "protocol": "wireguard"
+  }
+}
+```
+
+Poll `status --json` (or run `watch --json`) until `state` becomes
+`Connected` or `Error`. A failed background connect surfaces as state
+`Error` with `last_error`; it is not reported by the original `connect` call.
+`disconnect` processes the teardown before replying and returns
+`{"action":"disconnect","state":"Disconnected"}`.
+
+#### `watch --json`
+
+Streams one JSON object per line (NDJSON), prefixed by a `type`:
+
+```console
+$ pvpnctl watch --json | jq -c 'select(.type == "status") | .data.state'
+{"schema_version":1,"type":"status","data":{...}}
+{"schema_version":1,"type":"stats","data":{"rx_bytes":123,"tx_bytes":456,"handshake_epoch":1767323045}}
+```
+
+The stream starts with the current status (and stats while connected). A lost
+daemon connection exits `3`; `Ctrl+C` / `SIGTERM` exits `0`. Because the
+stream is NDJSON, no one-shot error envelope is printed after it starts.
+
+#### `version` and `daemon`
+
+`version --json` works without a running daemon and reports `daemon_version`
+as `null` and `daemon_reachable: false`. `daemon --json` is a reachability
+probe: it exits `0` with `reachable: false` when the daemon is down, rather
+than treating that as a command failure.
+
+#### `profiles --json`
+
+`profiles` reads and writes the local config, so it works without a running
+daemon. `profiles list --json` returns the default name and every saved
+profile:
+
+```json
+{
+  "schema_version": 1,
+  "ok": true,
+  "data": {
+    "default_profile": "work",
+    "profiles": [
+      {
+        "name": "work",
+        "default": true,
+        "protocol": "stealth",
+        "country": "NO",
+        "countries": [],
+        "preferred_countries": ["NO", "SE"],
+        "killswitch": true,
+        "reconnect": null,
+        "netshield": 2,
+        "vpn_accelerator": null,
+        "moderate_nat": null,
+        "port_forwarding": null,
+        "custom_dns": [],
+        "filters": {
+          "country": null,
+          "min_tier": 0,
+          "max_tier": 0,
+          "features": 0,
+          "exclude_features": 0,
+          "online_only": false,
+          "free_only": false,
+          "secure_core": false,
+          "p2p": true,
+          "tor": false,
+          "streaming": false,
+          "search_query": null,
+          "exclude_name": null
+        }
+      }
+    ],
+    "count": 1
+  }
+}
+```
+
+`profiles add`, `profiles remove`, `profiles set-default`, and
+`profiles clear-default` return
+`{"action":"profiles_*","profile":...,"default_profile":...}`, with the same
+explicit-`null` convention for absent values.
+
+#### Custom templates
+
+For output that matches an existing status bar or format exactly, use
+`--template` (Go `text/template`). It receives `.SchemaVersion`, `.Command`,
+`.Data`, and `.Now`, plus helpers `json`, `duration`, `bytes`, `join`,
+`upper`, `lower`, `trim`, and `default`:
+
+```console
+$ pvpnctl status --template '{{.Data.State}} {{.Data.Server}} ↓{{bytes .Data.RxBytes}}'
+Connected DE#905 ↓2.1 GB
+
+$ pvpnctl servers --template '{{range .Data.Servers}}{{.Name}} {{.Load}}%
+{{end}}' --limit 5
+```
+
+Templates are mutually exclusive with `--json`. With `watch`, `.Command` is
+the event type (`status` or `stats`), so branch on it:
+
+```console
+$ pvpnctl watch --template '{{if eq .Command "status"}}status {{.Data.State}}{{else}}stats {{.Data.RxBytes}}{{end}}'
+status Connected
+stats 469717472
+```
+
+The legacy `--format waybar` remains available for waybar and is separate
+from the versioned JSON contract.
+
 On first launch the TUI shows a login screen. After login, your session is saved and you go straight to the server list.
 
 ### Keybindings
@@ -272,6 +543,29 @@ Note: Custom DNS bypasses NetShield ad/tracker blocking.
 
 Stored in `~/.config/pvpn/config.toml` (respects `SUDO_USER` for the real home directory).
 Session data in `~/.local/share/pvpn/session.enc` (encrypted with machine-id derived key).
+
+## Android
+
+A lightweight Android client lives in [`android/`](android/README.md): a
+single-screen Kotlin/Compose app that reuses this repo's Go Proton API
+core (`internal/api`) through a gomobile bridge
+(`android/mobilebridge/`) and tunnels with the official WireGuard
+Android tunnel library. It is built for **free accounts** (Tier-0
+servers only, no paid certificate features). Plain WireGuard for now —
+no Stealth or Local Agent yet. Build steps, architecture, and
+verification status are in [`android/README.md`](android/README.md).
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `cmd/pvpnd`, `cmd/pvpn`, `cmd/pvpnctl` | Linux daemon, TUI, CLI (built by `make build`) |
+| `internal/` | Shared Go core: Proton API, VPN, daemon, TUI, IPC, Stealth |
+| `android/mobilebridge/` | gomobile facade over `internal/api` for Android |
+| `android/app/` | Kotlin Android app (Gradle) |
+| `dist/` | systemd units, PKGBUILD (referenced by Makefile/installers/CI) |
+| `tools/screenshot/` | README screenshot generator (`make screenshots`) |
+| `assets/`, `docs/` | README images, project spec |
 
 ## License
 

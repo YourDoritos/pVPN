@@ -56,9 +56,9 @@ func printHelp() {
 	fmt.Println("  PVPN_SOCKET     Override the IPC socket path")
 	fmt.Println("                  (default: /run/pvpn/pvpn.sock)")
 	fmt.Println("  PVPN_APPVERSION Override the x-pm-appversion header sent to the API")
-	fmt.Println("                  (default: linux-vpn@4.19.0)")
+	fmt.Println("                  (default: linux-vpn@6.0.0)")
 	fmt.Println("  PVPN_USERAGENT  Override the User-Agent header sent to the API")
-	fmt.Println("                  (default: ProtonVPN/4.19.0 (Linux; go-pvpn))")
+	fmt.Println("                  (default: ProtonVPN/6.0.0 (Linux; go-pvpn))")
 	fmt.Println()
 	fmt.Println("Options:")
 	fmt.Println("  -v, --version   Print version and exit")
@@ -116,6 +116,7 @@ func run() error {
 	}
 
 	d := daemon.New(cfg, client, store)
+	d.SetVersion(version)
 
 	// Handle signals for clean shutdown
 	sigCh := make(chan os.Signal, 1)

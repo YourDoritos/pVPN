@@ -123,6 +123,12 @@ func (m *StatusModel) SetFromDaemonStatus(data *ipc.StatusData) {
 		m.SetReconnecting()
 	case "Disconnected":
 		m.SetDisconnected()
+	case "Error":
+		msg := data.LastError
+		if msg == "" {
+			msg = "connection error"
+		}
+		m.SetError(fmt.Errorf("%s", msg))
 	}
 }
 

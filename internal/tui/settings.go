@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 
 	"github.com/YourDoritos/pvpn/internal/config"
@@ -20,6 +21,7 @@ type settingItem struct {
 
 var settingItems = []settingItem{
 	{label: "Protocol", key: "protocol", kind: "choice", choices: []string{"Smart", "WireGuard", "Stealth"}},
+	{label: "Profile", key: "profile", kind: "choice"},
 	{label: "Kill Switch", key: "killswitch", kind: "bool"},
 	{label: "VPN Accelerator", key: "vpn_accelerator", kind: "bool"},
 	{label: "Moderate NAT", key: "moderate_nat", kind: "bool"},
@@ -71,7 +73,11 @@ func (m SettingsModel) Update(msg tea.Msg, cfg *config.Config, dc *ipc.Client) (
 	case tea.KeyMsg:
 		// DNS editing mode intercepts all keys
 		if m.dnsEditing {
-			return m.handleDNSInput(msg, cfg)
+			m2, cmd := m.handleDNSInput(msg, cfg)
+			if msg.String() == "enter" && !m2.dnsEditing {
+				m2.save(cfg, dc)
+			}
+			return m2, cmd
 		}
 
 		switch msg.String() {
@@ -80,29 +86,31 @@ func (m SettingsModel) Update(msg tea.Msg, cfg *config.Config, dc *ipc.Client) (
 		case "down", "j":
 			m.moveCursor(1)
 		case "enter", " ":
-			return m.handleAction(cfg, dc)
-		case "left":
-			m.adjustSetting(cfg, -1)
-			m.saved = false
-			m.saveErr = nil
-		case "right":
-			m.adjustSetting(cfg, 1)
-			m.saved = false
-			m.saveErr = nil
-		case "s":
-			if cfg != nil {
-				if err := cfg.Save(); err != nil {
-					m.saveErr = err
-					m.saved = false
-					return m, nil
-				}
-				m.saveErr = nil
-				m.saved = true
-				// Notify daemon so live settings (kill switch) take effect immediately
-				if dc != nil {
-					go dc.NotifySettingsChanged()
-				}
+			m2, cmd, changed := m.handleAction(cfg, dc)
+			// Auto-save: a change made here is persisted immediately.
+			// Actions that don't alter the config (opening the DNS
+			// editor, logout) must not rewrite the file.
+			if changed {
+				m2.save(cfg, dc)
 			}
+			return m2, cmd
+		case "left":
+			if m.adjustSetting(cfg, -1) {
+				m.saved = false
+				m.saveErr = nil
+				m.save(cfg, dc)
+			}
+		case "right":
+			if m.adjustSetting(cfg, 1) {
+				m.saved = false
+				m.saveErr = nil
+				m.save(cfg, dc)
+			}
+		case "s":
+			// Manual save is kept alongside auto-save: re-writing the
+			// current (unchanged) config is harmless, and it gives the
+			// user a way to retry after a failed write.
+			m.save(cfg, dc)
 		}
 	}
 	return m, nil
@@ -128,14 +136,16 @@ func (m *SettingsModel) moveCursor(dir int) {
 	}
 }
 
-func (m SettingsModel) handleAction(cfg *config.Config, dc *ipc.Client) (SettingsModel, tea.Cmd) {
+// handleAction applies the action on the current row. The returned bool
+// reports whether the config was actually changed; only then should the
+// caller auto-save. Opening the DNS editor and logging out change nothing.
+func (m SettingsModel) handleAction(cfg *config.Config, dc *ipc.Client) (SettingsModel, tea.Cmd, bool) {
 	item := settingItems[m.cursor]
 
 	switch item.key {
 	case "dns":
-		// Toggle between Proton and Custom
 		if cfg == nil {
-			return m, nil
+			return m, nil, false
 		}
 		// Open the editor pre-filled with whatever is configured. It used
 		// to clear a custom entry straight back to Proton, so correcting
@@ -144,20 +154,22 @@ func (m SettingsModel) handleAction(cfg *config.Config, dc *ipc.Client) (Setting
 		m.dnsEditing = true
 		m.dnsInput = strings.Join(cfg.DNS.CustomDNS, " ")
 		m.dnsErr = ""
-		return m, nil
+		return m, nil, false
 	case "logout":
 		if dc != nil {
 			return m, func() tea.Msg {
 				dc.Logout()
 				return LogoutMsg{}
-			}
+			}, false
 		}
-		return m, nil
+		return m, nil, false
 	default:
-		m.toggleSetting(cfg)
-		m.saved = false
+		changed := m.toggleSetting(cfg)
+		if changed {
+			m.saved = false
+		}
+		return m, nil, changed
 	}
-	return m, nil
 }
 
 func (m SettingsModel) handleDNSInput(msg tea.KeyMsg, cfg *config.Config) (SettingsModel, tea.Cmd) {
@@ -222,13 +234,15 @@ func parseDNSInput(input string) (servers []string, invalid []string) {
 	return servers, invalid
 }
 
-func (m *SettingsModel) toggleSetting(cfg *config.Config) {
+// toggleSetting applies the enter/space action for the current row and
+// reports whether the config was changed.
+func (m *SettingsModel) toggleSetting(cfg *config.Config) bool {
 	if cfg == nil {
-		return
+		return false
 	}
 	item := settingItems[m.cursor]
 	if item.kind == "separator" || item.kind == "action" {
-		return
+		return false
 	}
 	switch item.key {
 	case "protocol":
@@ -240,6 +254,8 @@ func (m *SettingsModel) toggleSetting(cfg *config.Config) {
 		default:
 			cfg.Connection.Protocol = "smart"
 		}
+	case "profile":
+		return m.adjustSetting(cfg, 1)
 	case "killswitch":
 		cfg.Connection.KillSwitch = !cfg.Connection.KillSwitch
 	case "vpn_accelerator":
@@ -254,24 +270,54 @@ func (m *SettingsModel) toggleSetting(cfg *config.Config) {
 		cfg.Connection.Reconnect = !cfg.Connection.Reconnect
 	case "auto_connect":
 		cfg.Connection.AutoConnect = !cfg.Connection.AutoConnect
+	default:
+		return false
 	}
+	return true
 }
 
-func (m *SettingsModel) adjustSetting(cfg *config.Config, dir int) {
+// adjustSetting applies a left/right adjustment for the current row and
+// reports whether the config was changed. Rows where left/right only opens
+// the DNS editor return false.
+func (m *SettingsModel) adjustSetting(cfg *config.Config, dir int) bool {
 	if cfg == nil {
-		return
+		return false
 	}
 	item := settingItems[m.cursor]
 	if item.kind == "separator" || item.kind == "action" {
-		return
+		return false
 	}
 	switch item.key {
+	case "profile":
+		profiles := profileNames(cfg)
+		if len(profiles) == 0 {
+			return false
+		}
+		old := cfg.DefaultProfile
+		current := -1
+		for i, name := range profiles {
+			if name == cfg.DefaultProfile {
+				current = i
+				break
+			}
+		}
+		current += dir
+		if current < 0 {
+			current = len(profiles) - 1
+		}
+		if current >= len(profiles) {
+			current = 0
+		}
+		cfg.DefaultProfile = profiles[current%len(profiles)]
+		return cfg.DefaultProfile != old
 	case "netshield":
+		old := cfg.Features.NetShield
 		v := cfg.Features.NetShield + dir
 		if v < 0 {
 			v = 2
 		}
 		cfg.Features.NetShield = v % 3
+		return cfg.Features.NetShield != old
 	case "protocol":
 		protos := []string{"smart", "wireguard", "stealth"}
 		idx := 0
@@ -286,19 +332,21 @@ func (m *SettingsModel) adjustSetting(cfg *config.Config, dir int) {
 			idx = len(protos) - 1
 		}
 		cfg.Connection.Protocol = protos[idx%len(protos)]
+		return true
 	case "dns":
 		// Toggle between Proton and Custom via left/right
-		if cfg != nil {
-			if len(cfg.DNS.CustomDNS) > 0 {
-				cfg.DNS.CustomDNS = nil
-				m.saved = false
-				m.saveErr = nil
-			} else {
-				m.dnsEditing = true
-				m.dnsInput = ""
-			}
+		if len(cfg.DNS.CustomDNS) > 0 {
+			cfg.DNS.CustomDNS = nil
+			m.saved = false
+			m.saveErr = nil
+			return true
 		}
+		m.dnsEditing = true
+		m.dnsInput = ""
+		m.dnsErr = ""
+		return false
 	}
+	return false
 }
 
 func (m SettingsModel) ViewWithConfig(cfg *config.Config) string {
@@ -336,9 +384,12 @@ func (m SettingsModel) ViewWithConfig(cfg *config.Config) string {
 		statusLine = StyleSuccess.Render("Settings saved!")
 	}
 
-	helpText := "j/k: navigate  enter/space: toggle  left/right: adjust  s: save"
+	// Auto-save: changes persist as soon as they're made. Keep "s: save"
+	// (and the same layout) for anyone used to the manual key, and say so
+	// rather than claiming saving requires a keypress.
+	helpText := "j/k: navigate  enter/space: toggle  left/right: adjust  s: save\nchanges are saved automatically"
 	if m.dnsEditing {
-		helpText = "DNS IPs (comma/space separated)  empty = Proton  enter: confirm  esc: cancel  (then s: save)"
+		helpText = "DNS IPs (comma/space separated)  empty = Proton  enter: confirm  esc: cancel  saved automatically"
 	}
 	help := StyleHelp.Render(helpText)
 
@@ -397,6 +448,12 @@ func getSettingValue(cfg *config.Config, item settingItem, editing bool, dnsInpu
 		return StyleDim.Render("?")
 	}
 	switch item.key {
+	case "profile":
+		name := cfg.DefaultProfile
+		if name == "" {
+			name = "none"
+		}
+		return StyleValue.Render(name)
 	case "protocol":
 		idx := 0
 		switch cfg.Connection.Protocol {
@@ -445,4 +502,32 @@ func choiceValue(idx int, choices []string) string {
 		return "?"
 	}
 	return StyleValue.Render(choices[idx])
+}
+
+func profileNames(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	names := []string{""} // empty = no profile
+	for name := range cfg.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names[1:])
+	return names
+}
+
+func (m *SettingsModel) save(cfg *config.Config, dc *ipc.Client) {
+	if cfg == nil {
+		return
+	}
+	if err := cfg.Save(); err != nil {
+		m.saveErr = err
+		m.saved = false
+		return
+	}
+	m.saveErr = nil
+	m.saved = true
+	if dc != nil {
+		go dc.NotifySettingsChanged()
+	}
 }

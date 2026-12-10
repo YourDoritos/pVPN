@@ -3,6 +3,8 @@ package tui
 // Custom DNS entry: validation, and editing an existing value.
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -89,6 +91,19 @@ func TestDNSEntry_EditingExistingValuePrefills(t *testing.T) {
 func TestDNSEntry_EmptyInputRestoresProton(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.DNS.CustomDNS = []string{"1.1.1.1"}
+
+	// Confirming the field auto-saves; keep that write in a temp dir,
+	// not the real system config.
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "cfg")
+	dataDir := filepath.Join(dir, "data")
+	if err := os.MkdirAll(cfgDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dataDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(config.SetDirsForTest(cfgDir, dataDir))
 
 	app := settingsAppEditingDNS(cfg)
 	m, _ := app.Update(tea.KeyMsg{Type: tea.KeyEnter})
