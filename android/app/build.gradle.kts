@@ -61,11 +61,10 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
 
-    // Userspace WireGuard tunnel (GoBackend + VpnService) from the
-    // official WireGuard Android project. Apache-2.0.
-    implementation("com.wireguard.android:tunnel:1.0.20260102")
-
-    // Go Proton API core (internal/api + SRP + certificate), built by
-    // android/build-aar.sh via gomobile bind. See android/README.md.
+    // Go Proton API core (internal/api + SRP + certificate) AND the
+    // wireguard-go tunnel device, in one Go runtime (gomobile bind).
+    // NOT com.wireguard.android:tunnel: its libwg-go.so Go runtime
+    // symbol-clashes with libgojni.so in the same process (verified
+    // crash in wgTurnOn). See android/mobilebridge/tunnel.go.
     implementation(files("libs/pvpncore.aar"))
 }

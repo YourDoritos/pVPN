@@ -549,8 +549,9 @@ Session data in `~/.local/share/pvpn/session.enc` (encrypted with machine-id der
 A lightweight Android client lives in [`android/`](android/README.md): a
 single-screen Kotlin/Compose app that reuses this repo's Go Proton API
 core (`internal/api`) through a gomobile bridge
-(`android/mobilebridge/`) and tunnels with the official WireGuard
-Android tunnel library. It is built for **free accounts** (Tier-0
+(`android/mobilebridge/`) and tunnels with a wireguard-go device
+inside that same Go library (one Go runtime — see
+`android/mobilebridge/tunnel.go`). It is built for **free accounts** (Tier-0
 servers only, no paid certificate features). Plain WireGuard for now —
 no Stealth or Local Agent yet. Build steps, architecture, and
 verification status are in [`android/README.md`](android/README.md).

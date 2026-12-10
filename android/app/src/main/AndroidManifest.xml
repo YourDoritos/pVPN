@@ -20,8 +20,15 @@
             </intent-filter>
         </activity>
 
-        <!-- GoBackend$VpnService is declared by the WireGuard tunnel
-             library's own manifest (BIND_VPN_SERVICE, exported=false);
-             redeclaring it here conflicts in the manifest merger. -->
+        <!-- Own VpnService: the tunnel device lives in the Go bridge
+             library (single Go runtime; see android/mobilebridge/tunnel.go). -->
+        <service
+            android:name=".PvService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

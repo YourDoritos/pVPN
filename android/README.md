@@ -12,10 +12,21 @@ Kotlin UI (Compose, single screen)
   login ──► gomobile bridge (android/mobilebridge/, JSON in/out)
               └─► internal/api  (SRP auth + 2FA, /vpn/v2 account info,
                                  /vpn/v1/logicals, /vpn/v1/certificate)
-  connect ─► WireGuard config text from the bridge
-              └─► com.wireguard.android:tunnel GoBackend
-                    (userspace wireguard-go behind android.net.VpnService)
+  connect ─► WireGuard params from the bridge ─► PvService (VpnService)
+                    establishes the TUN, passes its fd to Go
+              └─► wireguard-go device INSIDE the same Go library
+                    (android/mobilebridge/tunnel.go), UDP sockets
+                    protect()ed by PvService via fds peeked from Go
 ```
+
+The tunnel deliberately does **not** use `com.wireguard.android:tunnel`:
+that library's `libwg-go.so` is a second Go runtime whose exported
+cgo/runtime symbols (`crosscall2`, `x_cgo_*`, …) collide with
+gomobile's `libgojni.so` in one process — verified on emulator:
+`wgTurnOn` segfaults immediately after TUN establishment. Building
+the device into the bridge library (one runtime — the same approach
+Proton's own app takes) avoids the clash and keeps Stealth (custom
+TLS bind) available in the same place later.
 
 What is reused from the Linux client, unchanged:
 
@@ -36,9 +47,9 @@ What is replaced (the Linux mechanisms have no Android equivalent):
 
 | Linux (`pvpnd`) | Android |
 |---|---|
-| Kernel WireGuard via netlink/`wgctrl` (root) | Userspace wireguard-go via `VpnService` + WireGuard `GoBackend` |
-| systemd/NetworkManager DNS + routes | `VpnService.Builder` built by `GoBackend` from the parsed config (addresses, Proton DNS `10.2.0.1`, full-tunnel routes, MTU) |
-| nftables kill switch | `Builder.setBlocking(true)` semantics from the tunnel library |
+| Kernel WireGuard via netlink/`wgctrl` (root) | Userspace wireguard-go device in the Go bridge, fed by a `VpnService` fd (`PvService`) |
+| systemd/NetworkManager DNS + routes | `VpnService.Builder` in `PvService` (address `10.2.0.2/32`, Proton DNS `10.2.0.1`, full-tunnel route, MTU 1420) |
+| nftables kill switch | `Builder.setBlocking(true)` in `PvService` |
 | Unix-socket daemon IPC | In-process gomobile calls; session persisted encrypted |
 
 Session storage: the bridge returns the session JSON
@@ -82,9 +93,11 @@ Implemented:
 
 Not yet (deliberately deferred):
 
-- **Stealth (WireGuard-over-TLS)** — the stock tunnel library speaks
-  plain WireGuard only. Stealth needs Proton's custom bind; the Linux
-  implementation in `internal/stealth/` is the reference.
+- **Stealth (WireGuard-over-TLS)** — the tunnel currently speaks
+  plain WireGuard only (stdlib UDP bind in `tunnel.go`). Stealth needs
+  a custom TLS bind — the Linux implementation in `internal/stealth/`
+  is the reference, and the single-library tunnel makes it a drop-in
+  bind swap when tackled.
 - **Local Agent** (post-connect mTLS feature negotiation on
   `10.2.0.1:65432`) — features are requested at certificate time
   instead, all paid ones off. Fine for free; revisit if Proton jails
@@ -111,15 +124,18 @@ Not yet (deliberately deferred):
   both headers are bumped together). `android-vpn@*` auth/info
   attempts are answered `401` by the API, so the bridge deliberately
   uses the linux-vpn pair; see `android/mobilebridge/pvpnmobile.go`.
-- **Not yet verified against a live free account**: that
-  `/vpn/v1/certificate` grants a free cert with the all-features-off
-  request and that the resulting tunnel passes traffic. This needs a
-  real free Proton login on a device — the first thing to try with
-  the APK above. If the handshake succeeds, the remaining work is
-  Stealth + Local Agent parity.
+- **Live free account verified end-to-end on emulator (2026-12-10)**:
+  real login (no 2FA on that account), Tier-0 list, certificate
+  granted with all-features-off request, tunnel established to a
+  CA-FREE server, and traffic confirmed exiting at that server's
+  Proton Vancouver IP (ipify + geolocation: `PV-SL-HOSTED-Vancouver`),
+  reverting to the host IP after disconnect. This test also caught
+  and fixed two bugs: the two-Go-runtime crash above, and Disconnect
+  not stopping the system-bound `VpnService` (now driven from inside
+  the service via an ACTION_STOP intent). Remaining parity work:
+  Stealth + Local Agent.
 
 ## License
 
 GPL-3.0, same as the Linux client (the Go core pulls in
-`ProtonVPN/go-vpn-lib`). The WireGuard tunnel library is Apache-2.0
-and used as-is.
+`ProtonVPN/go-vpn-lib`; `golang.zx2c4.com/wireguard` is MIT).

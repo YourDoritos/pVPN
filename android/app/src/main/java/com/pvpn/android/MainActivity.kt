@@ -1,6 +1,7 @@
 package com.pvpn.android
 
 import android.app.Activity
+import android.content.Intent
 import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -63,26 +64,28 @@ private fun PvpnApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val store = remember { SecureStore(context) }
-    val tunnel = remember { TunnelController(context) }
 
     // The Go client holds the session in memory. On cold start it is
     // rehydrated from the Keystore-encrypted blob; a corrupt blob just
     // means "log in again".
     val client = remember {
         val saved = store.load()
-        try {
+        val created = try {
             Pvpnmobile.newClient(saved ?: "")
         } catch (e: Exception) {
             store.clear()
             Pvpnmobile.newClient("")
         }
+        GoBridge.client = created // shared with PvService (same process)
+        created
     }
 
     var loggedIn by remember { mutableStateOf(client.isAuthenticated) }
     var needs2fa by remember { mutableStateOf(false) }
     var accountLabel by remember { mutableStateOf("") }
     var servers by remember { mutableStateOf<List<Server>>(emptyList()) }
-    var connectedServer by remember { mutableStateOf<String?>(null) }
+    // Tunnel state lives in TunnelState (written by PvService).
+    val connectedServer = TunnelState.connectedServer
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
 
@@ -132,10 +135,7 @@ private fun PvpnApp() {
                     )
                 }
                 servers = list
-                connectedServer = withContext(Dispatchers.IO) {
-                    // Best-effort: tunnel state may outlive the activity.
-                    if (tunnel.isUp()) connectedServer else null
-                }
+                // Tunnel state is TunnelState's; it survives here unchanged.
                 status = if (list.isEmpty()) "No servers available for this account."
                 else "${list.size} servers"
             } catch (e: Exception) {
@@ -156,10 +156,19 @@ private fun PvpnApp() {
                     fail(res.optString("error"))
                     return@launch
                 }
-                val configText = res.optString("config")
-                withContext(Dispatchers.IO) { tunnel.connect(configText) }
-                connectedServer = serverName
-                status = "Connected to $serverName"
+                // Hand the WireGuard params to PvService, which establishes
+                // the TUN and starts the in-Go wireguard device.
+                val intent = Intent(context, PvService::class.java).apply {
+                    putExtra(PvService.EXTRA_PRIVATE_KEY, res.optString("private_key"))
+                    putExtra(PvService.EXTRA_PUBLIC_KEY, res.optString("public_key"))
+                    putExtra(PvService.EXTRA_ENDPOINT, res.optString("endpoint"))
+                    putExtra(PvService.EXTRA_SERVER, serverName)
+                    putExtra(PvService.EXTRA_ADDRESS, res.optString("address", "10.2.0.2/32"))
+                    putExtra(PvService.EXTRA_DNS, res.optString("dns", "10.2.0.1"))
+                    putExtra(PvService.EXTRA_MTU, res.optInt("mtu", 1420))
+                }
+                context.startService(intent)
+                status = "Connecting to $serverName…"
             } catch (e: Exception) {
                 fail(e.message ?: "connect failed")
             } finally {
@@ -195,8 +204,12 @@ private fun PvpnApp() {
         scope.launch {
             busy = true
             try {
-                withContext(Dispatchers.IO) { tunnel.disconnect() }
-                connectedServer = null
+                // Ask the service itself to tear down (stopService does
+                // not stop a system-bound VpnService).
+                context.startService(
+                    Intent(context, PvService::class.java).setAction(PvService.ACTION_STOP)
+                )
+                TunnelState.connectedServer = null
                 status = "Disconnected"
             } catch (e: Exception) {
                 fail(e.message ?: "disconnect failed")
@@ -210,15 +223,15 @@ private fun PvpnApp() {
         scope.launch {
             busy = true
             try {
-                withContext(Dispatchers.IO) {
-                    runCatching { tunnel.disconnect() }
-                    client.logout()
-                }
+                context.startService(
+                    Intent(context, PvService::class.java).setAction(PvService.ACTION_STOP)
+                )
+                withContext(Dispatchers.IO) { client.logout() }
                 store.clear()
                 loggedIn = false
                 needs2fa = false
                 servers = emptyList()
-                connectedServer = null
+                TunnelState.connectedServer = null
                 accountLabel = ""
                 status = "Logged out"
             } catch (e: Exception) {
@@ -380,8 +393,9 @@ private fun PvpnApp() {
             CircularProgressIndicator()
             Spacer(Modifier.height(8.dp))
         }
-        if (status.isNotBlank()) {
-            Text(status, style = MaterialTheme.typography.bodyMedium)
+        val shownStatus = TunnelState.error ?: status
+        if (shownStatus.isNotBlank()) {
+            Text(shownStatus, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }

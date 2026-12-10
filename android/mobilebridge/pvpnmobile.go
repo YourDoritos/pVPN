@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/YourDoritos/pvpn/internal/api"
+	"golang.zx2c4.com/wireguard/device"
 )
 
 // The Android app identifies with the same linux-vpn version pair the
@@ -56,6 +57,10 @@ type Client struct {
 	tierKnown bool
 	planTitle string
 	servers   []api.LogicalServer
+
+	// Live tunnel (tunnel.go); nil when disconnected.
+	tunnelDev  *device.Device
+	tunnelBind *peekingBind
 }
 
 // NewClient creates a client. sessionJSON is "" for a fresh login, or a
@@ -127,11 +132,19 @@ func (c *Client) Submit2FA(code string) string {
 func (c *Client) Logout() string {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	c.mu.Lock()
-	c.tierKnown = false
-	c.kp, c.cert = nil, nil
-	c.servers = nil
-	c.mu.Unlock()
+	dev := func() *device.Device {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.tierKnown = false
+		c.kp, c.cert = nil, nil
+		c.servers = nil
+		out := c.tunnelDev
+		c.tunnelDev, c.tunnelBind = nil, nil
+		return out
+	}()
+	if dev != nil {
+		dev.Close()
+	}
 	_ = c.client.Logout(ctx)
 	return okJSON(nil)
 }
@@ -252,7 +265,12 @@ func (c *Client) ConnectConfig(serverName string) string {
 	return okJSON(map[string]interface{}{
 		"config": cfg, "server": server.Name,
 		"country": server.ExitCountry, "city": server.City,
-		"endpoint": fmt.Sprintf("%s:%d", phys.EntryIP, wgPort),
+		"endpoint":    fmt.Sprintf("%s:%d", phys.EntryIP, wgPort),
+		"private_key": kp.WireGuardPrivateKey,
+		"public_key":  phys.X25519PublicKey,
+		"address":     vpnAddress,
+		"dns":         protonDNS,
+		"mtu":         1420,
 	})
 }
 
