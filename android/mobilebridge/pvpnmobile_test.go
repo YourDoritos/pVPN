@@ -32,6 +32,9 @@ func freeAccountServer(t *testing.T, cert *recordedCert) *httptest.Server {
 			 "Servers":[{"EntryIP":"198.51.100.20","Status":1,"X25519PublicKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}]}
 		]}`))
 	})
+	mux.HandleFunc("/vpn/v1/location", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"Code":1000,"IP":"203.0.113.7","Country":"CA","ISP":"Datacamp"}`))
+	})
 	mux.HandleFunc("/vpn/v1/certificate", func(w http.ResponseWriter, r *http.Request) {
 		cert.hits++
 		if err := json.NewDecoder(r.Body).Decode(&cert.body); err != nil {
@@ -79,6 +82,18 @@ func TestFreeAccountSeesOnlyTierZero(t *testing.T) {
 	servers := got["servers"].([]interface{})
 	if len(servers) != 1 {
 		t.Fatalf("free account must see exactly the Tier-0 server, got %v", servers)
+	}
+}
+
+func TestLocation(t *testing.T) {
+	rec := &recordedCert{}
+	ts := freeAccountServer(t, rec)
+	defer ts.Close()
+	c := newTestClient(t, ts)
+
+	got := decode(t, c.Location())
+	if got["ok"] != true || got["ip"] != "203.0.113.7" || got["country"] != "CA" {
+		t.Fatalf("unexpected location: %v", got)
 	}
 }
 

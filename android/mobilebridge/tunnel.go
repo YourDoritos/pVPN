@@ -3,10 +3,14 @@ package pvpnmobile
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"golang.org/x/sys/unix"
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
@@ -28,15 +32,49 @@ import (
 // ---------------------------------------------------------------------------
 
 // fdTun is a minimal tun.Device backed by the fd from
-// VpnService.Builder.establish(). Blocking file I/O, one packet per
-// Read/Write (BatchSize 1) — slower than upstream's batched GRO path but
-// correct, and it avoids the linux-only tun implementation that does not
-// build for GOOS=android. Close() closes the fd, which unblocks Read.
+// VpnService.Builder.establish(). One packet per Read/Write
+// (BatchSize 1) — slower than upstream's batched GRO path but correct,
+// and it avoids the linux-only tun implementation that does not build
+// for GOOS=android.
+//
+// Read polls the tun fd + a wake pipe instead of blocking in read():
+// on Linux, close() from another goroutine does not reliably wake a
+// thread blocked in read() on a tun fd, which deadlocks device.Close()
+// (it waits for the reader goroutine in stopping.Wait()). Close()
+// writes to the wake pipe so Read always returns promptly.
 type fdTun struct {
 	file   *os.File
+	fd     int32
+	wakeR  int
+	wakeW  int
 	mtu    int
 	name   string
 	events chan tun.Event
+
+	closeOnce sync.Once
+	closed    atomic.Bool
+}
+
+var errTunClosed = errors.New("tun closed")
+
+func newFdTun(fd int64, mtu int) (*fdTun, error) {
+	if err := unix.SetNonblock(int(fd), true); err != nil {
+		return nil, err
+	}
+	var pipeFds [2]int
+	if err := unix.Pipe2(pipeFds[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+		return nil, err
+	}
+	r, w := pipeFds[0], pipeFds[1]
+	return &fdTun{
+		file:   os.NewFile(uintptr(fd), "tun0"),
+		fd:     int32(fd),
+		wakeR:  r,
+		wakeW:  w,
+		mtu:    mtu,
+		name:   "tun0",
+		events: make(chan tun.Event, 5),
+	}, nil
 }
 
 func (t *fdTun) File() *os.File { return t.file }
@@ -45,12 +83,40 @@ func (t *fdTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	if len(bufs) == 0 {
 		return 0, nil
 	}
-	n, err := t.file.Read(bufs[0][offset:])
-	sizes[0] = n
-	if n > 0 {
-		return 1, err
+	for {
+		if t.closed.Load() {
+			return 0, errTunClosed
+		}
+		fds := []unix.PollFd{
+			{Fd: t.fd, Events: unix.POLLIN},
+			{Fd: int32(t.wakeR), Events: unix.POLLIN},
+		}
+		n, err := unix.Poll(fds, -1)
+		if err != nil {
+			if err == unix.EINTR {
+				continue
+			}
+			return 0, err
+		}
+		if n == 0 {
+			continue
+		}
+		if t.closed.Load() || fds[1].Revents&unix.POLLIN != 0 {
+			return 0, errTunClosed
+		}
+		if fds[0].Revents&unix.POLLIN == 0 {
+			continue
+		}
+		m, rerr := t.file.Read(bufs[0][offset:])
+		if rerr == unix.EAGAIN {
+			continue
+		}
+		sizes[0] = m
+		if m > 0 {
+			return 1, rerr
+		}
+		return 0, rerr
 	}
-	return 0, err
 }
 
 func (t *fdTun) Write(bufs [][]byte, offset int) (int, error) {
@@ -69,8 +135,15 @@ func (t *fdTun) Events() <-chan tun.Event { return t.events }
 func (t *fdTun) BatchSize() int           { return 1 }
 
 func (t *fdTun) Close() error {
-	err := t.file.Close()
-	close(t.events)
+	var err error
+	t.closeOnce.Do(func() {
+		t.closed.Store(true)
+		_, _ = unix.Write(t.wakeW, []byte{1}) // wake Poll in Read
+		_ = unix.Close(t.wakeR)
+		_ = unix.Close(t.wakeW)
+		err = t.file.Close()
+		close(t.events)
+	})
 	return err
 }
 
@@ -114,22 +187,19 @@ func (b *peekingBind) socketFds() (int, int) {
 // fd transfers to Go; it is closed by StopTunnel). Keys are base64 as in
 // ConnectConfig output. Returns the usual JSON envelope.
 func (c *Client) StartTunnel(privateKeyB64, publicKeyB64, endpoint string, tunFd int64) string {
+	// Server switch: replace a running device instead of failing --
+	// the Kotlin side establishes the new TUN first, then calls this.
 	c.mu.Lock()
-	if c.tunnelDev != nil {
-		c.mu.Unlock()
-		return errJSON(fmt.Errorf("tunnel already running"))
-	}
+	old := c.tunnelDev
+	c.tunnelDev, c.tunnelBind = nil, nil
 	c.mu.Unlock()
-
-	file := os.NewFile(uintptr(tunFd), "tun0")
-	if file == nil {
-		return errJSON(fmt.Errorf("invalid tun fd %d", tunFd))
+	if old != nil {
+		old.Close() // also closes the old TUN fd (owned by the old device)
 	}
-	tunDev := &fdTun{
-		file:   file,
-		mtu:    1420,
-		name:   "tun0",
-		events: make(chan tun.Event, 5),
+
+	tunDev, terr := newFdTun(tunFd, 1420)
+	if terr != nil {
+		return errJSON(fmt.Errorf("invalid tun fd %d: %w", tunFd, terr))
 	}
 	bind := &peekingBind{Bind: conn.NewDefaultBind(), fd4: -1, fd6: -1}
 	logger := device.NewLogger(device.LogLevelError, "wg: ")

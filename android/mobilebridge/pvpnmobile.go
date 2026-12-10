@@ -118,6 +118,24 @@ func (c *Client) Login(username, password string) string {
 	})
 }
 
+// Location returns the IP/country/ISP Proton sees for this device:
+// our real IP before connecting, the VPN exit IP after. Powers the
+// big "unprotected/protected" header on the home screen. Note the
+// API socket is unprotected, so after the tunnel is up this call is
+// routed through it like any other app traffic (which is exactly
+// what we want to display).
+func (c *Client) Location() string {
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	loc, err := c.client.GetLocation(ctx)
+	if err != nil {
+		return errJSON(err)
+	}
+	return okJSON(map[string]interface{}{
+		"ip": loc.IP, "country": loc.Country, "isp": loc.ISP,
+	})
+}
+
 // Submit2FA completes login for accounts with TOTP enabled.
 func (c *Client) Submit2FA(code string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)

@@ -24,6 +24,9 @@ object TunnelState {
     var connectedServer by mutableStateOf<String?>(null)
     var connecting by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
+    var rxBytes by mutableStateOf(0L)
+    var txBytes by mutableStateOf(0L)
+    var connectedAtMs by mutableStateOf(0L)
 }
 
 /**
@@ -46,30 +49,55 @@ class PvService : VpnService() {
         // drops -> system unbinds -> onDestroy -> stopSelf completes).
         if (intent?.action == ACTION_STOP) {
             GoBridge.client?.stopTunnel()
+            lastParams = null // explicit stop: never auto-resurrect
             TunnelState.connectedServer = null
             TunnelState.connecting = false
             stopSelf()
             return START_NOT_STICKY
         }
-        val priv = intent?.getStringExtra(EXTRA_PRIVATE_KEY).orEmpty()
-        val pub = intent?.getStringExtra(EXTRA_PUBLIC_KEY).orEmpty()
-        val endpoint = intent?.getStringExtra(EXTRA_ENDPOINT).orEmpty()
-        val server = intent?.getStringExtra(EXTRA_SERVER).orEmpty()
-        val address = intent?.getStringExtra(EXTRA_ADDRESS) ?: "10.2.0.2/32"
-        val dns = intent?.getStringExtra(EXTRA_DNS) ?: "10.2.0.1"
-        val mtu = intent?.getIntExtra(EXTRA_MTU, 1420) ?: 1420
+        if (intent == null) {
+            // System restarting us (e.g. after process death). Only
+            // resurrect when the user kept auto-reconnect on and we
+            // still have the last params; fresh connects carry extras.
+            val p = lastParams
+            if (p != null && autoReconnectEnabled) {
+                TunnelState.connecting = true
+                Thread { startTunnel(p) }.start()
+                return START_STICKY
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val params = StartParams(
+            priv = intent.getStringExtra(EXTRA_PRIVATE_KEY).orEmpty(),
+            pub = intent.getStringExtra(EXTRA_PUBLIC_KEY).orEmpty(),
+            endpoint = intent.getStringExtra(EXTRA_ENDPOINT).orEmpty(),
+            server = intent.getStringExtra(EXTRA_SERVER).orEmpty(),
+            address = intent.getStringExtra(EXTRA_ADDRESS) ?: "10.2.0.2/32",
+            dns = intent.getStringExtra(EXTRA_DNS) ?: "10.2.0.1",
+            mtu = intent.getIntExtra(EXTRA_MTU, 1420) ?: 1420,
+            killSwitch = intent.getBooleanExtra(EXTRA_KILL_SWITCH, true),
+            excludedApps = intent.getStringArrayExtra(EXTRA_EXCLUDED_APPS)?.toList() ?: emptyList()
+        )
+        lastParams = params
+        autoReconnectEnabled = intent.getBooleanExtra(EXTRA_AUTO_RECONNECT, true)
 
         TunnelState.connecting = true
         TunnelState.error = null
         // Blocking bridge calls + protect polling: keep off the main thread.
-        Thread { startTunnel(priv, pub, endpoint, server, address, dns, mtu) }.start()
+        Thread { startTunnel(params) }.start()
         return START_STICKY
     }
 
-    private fun startTunnel(
-        priv: String, pub: String, endpoint: String, server: String,
-        address: String, dns: String, mtu: Int
-    ) {
+    private data class StartParams(
+        val priv: String, val pub: String, val endpoint: String, val server: String,
+        val address: String, val dns: String, val mtu: Int,
+        val killSwitch: Boolean, val excludedApps: List<String>
+    )
+
+    private fun startTunnel(p: StartParams) {
+        val priv = p.priv; val pub = p.pub; val endpoint = p.endpoint
+        val server = p.server; val address = p.address; val dns = p.dns; val mtu = p.mtu
         val client = GoBridge.client ?: try {
             Pvpnmobile.newClient("").also { GoBridge.client = it }
         } catch (e: Exception) {
@@ -79,8 +107,12 @@ class PvService : VpnService() {
 
         val builder = Builder()
             .setSession("pvpn")
-            .setBlocking(true) // kill-switch semantics: drop, never leak
+            .setBlocking(p.killSwitch) // kill switch: drop, never leak
             .setMtu(mtu)
+        // Split tunneling: excluded apps bypass the VPN entirely.
+        for (pkg in p.excludedApps) {
+            runCatching { builder.addDisallowedApplication(pkg) }
+        }
         val addrParts = address.split("/")
         builder.addAddress(addrParts[0], addrParts.getOrElse(1) { "32" }.toInt())
         builder.addDnsServer(dns)
@@ -118,8 +150,41 @@ class PvService : VpnService() {
             Thread.sleep(100)
         }
 
+        // Only call it connected once WireGuard actually handshakes.
+        var handshake = false
+        for (i in 0 until 30) {
+            val st = JSONObject(client.tunnelStats())
+            if (st.optBoolean("ok") && st.optLong("handshake_epoch") > 0) {
+                handshake = true
+                break
+            }
+            Thread.sleep(500)
+        }
+        if (!handshake) {
+            runCatching { client.stopTunnel() }
+            fail("No handshake — server unreachable (UDP may be blocked; Stealth is not supported yet)")
+            return
+        }
+
         TunnelState.connectedServer = server
+        TunnelState.connectedAtMs = System.currentTimeMillis()
         TunnelState.connecting = false
+        startStatsLoop(client)
+    }
+
+    private fun startStatsLoop(client: Client) {
+        if (!statsRunning.compareAndSet(false, true)) return
+        Thread {
+            while (TunnelState.connectedServer != null) {
+                val st = JSONObject(client.tunnelStats())
+                if (st.optBoolean("ok")) {
+                    TunnelState.rxBytes = st.optLong("rx_bytes")
+                    TunnelState.txBytes = st.optLong("tx_bytes")
+                }
+                Thread.sleep(2000)
+            }
+            statsRunning.set(false)
+        }.start()
     }
 
     private fun fail(msg: String) {
@@ -145,7 +210,15 @@ class PvService : VpnService() {
     }
 
     companion object {
+        private val statsRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        @Volatile private var lastParams: StartParams? = null
+        @Volatile private var autoReconnectEnabled: Boolean = true
+
         const val ACTION_STOP = "pvpn.STOP"
+        const val EXTRA_KILL_SWITCH = "pvpn.kill_switch"
+        const val EXTRA_AUTO_RECONNECT = "pvpn.auto_reconnect"
+        const val EXTRA_EXCLUDED_APPS = "pvpn.excluded_apps"
         const val EXTRA_PRIVATE_KEY = "pvpn.private_key"
         const val EXTRA_PUBLIC_KEY = "pvpn.public_key"
         const val EXTRA_ENDPOINT = "pvpn.endpoint"
