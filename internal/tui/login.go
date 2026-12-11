@@ -361,6 +361,6 @@ func (m LoginModel) View() string {
 		title, subtitle, "", fields, "", statusLine, "", help,
 	)
 
-	box := StyleBox.Width(50).Render(content)
+	box := StyleBox.Width(56).Render(content)
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
 }

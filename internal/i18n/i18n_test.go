@@ -155,13 +155,13 @@ func TestPlaceholdersMatch(t *testing.T) {
 // the sidebar's connect button. Keep in step with the widths in
 // internal/tui (StyleBox padding is 2 per side).
 var fitLimits = map[string]int{
-	"login.help":               46, // login box, 50
+	"login.help":               52, // login box, 56
 	"status.help_connected":    46, // status box, 50
 	"status.help_reconnecting": 46,
 	"status.help_disconnected": 46,
 	"status.help_error":        56, // error box, 60
 	"settings.help":            66, // settings box, 70
-	"settings.help_language":   46, // language picker, 50
+	"settings.help_language":   52, // language picker, 56
 	"servers.btn_connecting":   16, // connect button
 	"servers.btn_change":       16,
 	"servers.btn_connect":      16,

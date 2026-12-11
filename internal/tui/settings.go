@@ -463,7 +463,7 @@ func (m SettingsModel) viewLanguagePicker(cfg *config.Config) string {
 		scroll, "",
 		StyleHelp.Render(i18n.T("settings.help_language")),
 	)
-	box := StyleActiveBox.Width(50).Render(content)
+	box := StyleActiveBox.Width(56).Render(content)
 	return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, box)
 }
 
