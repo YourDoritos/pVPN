@@ -123,4 +123,7 @@ post_remove() {
   echo ":: Config in /etc/pvpn/ and data in /var/lib/pvpn/"
   echo "   were NOT removed. Delete manually if desired."
   echo ":: Old config may still exist in ~/.config/pvpn/ and ~/.local/share/pvpn/"
+  echo ":: If the network is still blocked after removal (daemon was"
+  echo "   wedged), lift leftover state with:"
+  echo "   sudo nft delete table inet pvpn_killswitch && sudo ip rule del priority 9999; sudo ip route flush table 51820; sudo ip link del pvpn0"
 }

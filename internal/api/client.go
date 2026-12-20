@@ -143,7 +143,21 @@ func NewClient(session *Session) *Client {
 				}
 				lastErr = err
 			}
-			return nil, fmt.Errorf("all pinned IPs for %s unreachable: %w", host, lastErr)
+			// Every pinned IP failed. Fall back to system DNS instead
+			// of failing the request outright: pins go stale when
+			// Proton rotates API addresses while the host is offline,
+			// and a dialer that can *only* use pins turns that into a
+			// permanent lockout (the kill switch allowlist holds the
+			// same stale IPs, so nothing can refresh them). The DNS
+			// fallback resolves via the system resolver — under the
+			// kill switch that reaches the LAN resolver, never the
+			// ISP's. The pin set is kept: a transient outage shouldn't
+			// throw away the boot-time fast path.
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err == nil {
+				return conn, nil
+			}
+			return nil, fmt.Errorf("all pinned IPs for %s unreachable (%w); DNS fallback failed: %v", host, lastErr, err)
 		},
 		MaxIdleConns:          10,
 		IdleConnTimeout:       90 * time.Second,

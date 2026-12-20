@@ -140,6 +140,27 @@ func LoadPinnedAPIIPs() []string {
 	return ips
 }
 
+// RestorePrebootKillSwitch reloads the persisted preboot ruleset into
+// the kernel when both the rules file and the state flag are present.
+// It reports whether a table load was attempted. Used by the daemon's
+// reconciler to repair a kill switch table that disappeared while no
+// tunnel is up (e.g. flushed by a firewall reload or an nftables
+// service restart) — the preboot file is the last known-good policy.
+//
+// It deliberately uses emergencyRunNFT so tests can stub the nft call.
+func RestorePrebootKillSwitch() (bool, error) {
+	if !prebootStateExists() {
+		return false, nil
+	}
+	if _, err := os.Stat(prebootRulesPath); err != nil {
+		return false, nil
+	}
+	if out, err := emergencyRunNFT("", "-f", prebootRulesPath); err != nil {
+		return true, fmt.Errorf("nft -f %s: %w: %s", prebootRulesPath, err, strings.TrimSpace(string(out)))
+	}
+	return true, nil
+}
+
 // ClearPrebootKillSwitch removes the state flag so the early-boot unit
 // skips on the next reboot. The ruleset file is left in place for debug
 // inspection — it's harmless without the flag.

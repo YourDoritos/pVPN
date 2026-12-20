@@ -1,6 +1,7 @@
 package vpn
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -52,11 +53,78 @@ var hardeningSysctls = map[string]string{
 	"/proc/sys/net/ipv4/conf/all/rp_filter":    "1",
 }
 
+// sysctlOriginalsPath persists the pre-hardening sysctl values so a
+// later process (emergency cleanup after a crash) can restore them.
+// The in-memory map alone is lost when pvpnd dies with SIGKILL, which
+// previously left arp_ignore/rp_filter hardened until reboot with no
+// way back except guessing distro defaults.
+var sysctlOriginalsPath = "/var/lib/pvpn/sysctl-originals.json"
+
 // newSysctlHardener constructs an uninitialized hardener. Call Apply to
 // snapshot existing values and write the new ones; call Revert to
 // restore. Apply / Revert are idempotent.
 func newSysctlHardener() *sysctlHardener {
 	return &sysctlHardener{saved: make(map[string]string)}
+}
+
+// loadPersistedSysctlOriginals reads the on-disk originals, if any.
+func loadPersistedSysctlOriginals() map[string]string {
+	data, err := os.ReadFile(sysctlOriginalsPath)
+	if err != nil {
+		return nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil
+	}
+	return m
+}
+
+// persistSysctlOriginals atomically-ish writes the originals map so a
+// crash between Apply and Revert still leaves a restorable record.
+func persistSysctlOriginals(saved map[string]string) {
+	if len(saved) == 0 {
+		return
+	}
+	data, err := json.Marshal(saved)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(sysctlOriginalsPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	tmp := sysctlOriginalsPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, sysctlOriginalsPath); err != nil {
+		os.Remove(tmp)
+	}
+}
+
+// RestorePersistedSysctls writes back sysctl values recorded by a
+// previous (possibly crashed) daemon's Apply, and removes the record.
+// Used by emergency cleanup, which runs in a process that never called
+// Apply and therefore has no in-memory originals. No record = no-op.
+func RestorePersistedSysctls() error {
+	saved := loadPersistedSysctlOriginals()
+	if len(saved) == 0 {
+		return nil
+	}
+	var firstErr error
+	for path, old := range saved {
+		if err := writeSysctl(path, old); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("restore sysctl %s=%s: %w", path, old, err)
+		}
+	}
+	// Remove the record even on partial failure? No — keep it so a
+	// retry (e.g. after fixing permissions) can restore the rest.
+	// Only clear it when every write succeeded.
+	if firstErr == nil {
+		os.Remove(sysctlOriginalsPath)
+	}
+	return firstErr
 }
 
 // Apply saves each hardening sysctl's current value and then writes
@@ -71,6 +139,16 @@ func newSysctlHardener() *sysctlHardener {
 // the hardening means losing a defense-in-depth layer, not losing
 // the VPN.
 func (h *sysctlHardener) Apply() {
+	// Adopt originals persisted by a previous daemon instance first.
+	// If a crashed predecessor left the values hardened, `old == want`
+	// below would otherwise skip recording anything and the true
+	// originals would be lost when the record is overwritten.
+	for path, orig := range loadPersistedSysctlOriginals() {
+		if _, ok := h.saved[path]; !ok {
+			h.saved[path] = orig
+		}
+	}
+	changed := false
 	for path, want := range hardeningSysctls {
 		old, err := readSysctl(path)
 		if err != nil {
@@ -78,28 +156,40 @@ func (h *sysctlHardener) Apply() {
 			continue
 		}
 		if old == want {
-			// Nothing to change and nothing to revert. Don't touch
-			// the saved map — on Revert we must only write back
-			// values we actually changed.
+			// Nothing to change. If originals were adopted above they
+			// stay in h.saved so Revert still restores the true
+			// pre-hardening values; otherwise there is nothing to
+			// revert for this path.
 			continue
 		}
 		if err := writeSysctl(path, want); err != nil {
 			log.Printf("sysctl hardener: write %s=%s: %v (skipping)", path, want, err)
 			continue
 		}
-		h.saved[path] = old
+		if _, ok := h.saved[path]; !ok {
+			h.saved[path] = old
+		}
+		changed = true
+	}
+	if changed {
+		persistSysctlOriginals(h.saved)
 	}
 }
 
 // Revert restores the saved sysctl values. Safe to call multiple times;
 // on the second call saved is empty and Revert is a no-op.
 func (h *sysctlHardener) Revert() {
+	allOK := true
 	for path, old := range h.saved {
 		if err := writeSysctl(path, old); err != nil {
 			log.Printf("sysctl hardener: restore %s=%s: %v", path, old, err)
+			allOK = false
 		}
 	}
 	h.saved = make(map[string]string)
+	if allOK {
+		os.Remove(sysctlOriginalsPath)
+	}
 }
 
 func readSysctl(path string) (string, error) {

@@ -5,10 +5,18 @@
 # (both land in /usr/local/bin and /etc/systemd/system).
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/YourDoritos/pVPN/main/uninstall.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/FrostCalibr/pVPN/main/uninstall.sh | sudo bash
 #
 # Purge user config and session data as well:
-#   curl -fsSL https://raw.githubusercontent.com/YourDoritos/pVPN/main/uninstall.sh | sudo bash -s -- --purge
+#   curl -fsSL https://raw.githubusercontent.com/FrostCalibr/pVPN/main/uninstall.sh | sudo bash -s -- --purge
+#
+# Both modes lift *live* kernel state (kill switch table, policy
+# rules/routes, pvpn0, DNS overrides, hardened sysctls) so an
+# uninstall can never leave the host blackholed — including when the
+# daemon was wedged or crashed and could not clean up itself.
+# --purge additionally deletes on-disk state: /etc/pvpn, /var/lib/pvpn
+# (session, server cache, preboot flag/rules, pinned IPs, sysctl
+# originals — restored first), and legacy home dirs.
 #
 # The script is idempotent: running it twice, or on a system where pVPN
 # was never installed, exits 0 with a "nothing to remove" summary.
@@ -65,6 +73,72 @@ if command -v systemctl >/dev/null 2>&1; then
         removed_anything=1
     fi
 fi
+
+# --- lift live kernel state ----------------------------------------------------
+# Shell equivalent of `pvpnctl emergency`'s kernel half, for the case
+# where the daemon is dead/wedged and cannot tear down itself. Runs in
+# both modes: a regular uninstall keeps on-disk state for a later
+# reinstall, but must never leave live blocking state behind.
+lift_live_state() {
+    log "Lifting any live pVPN kernel/network state..."
+
+    # DNS first, while pvpn0 still exists (resolved cannot revert a
+    # deleted link).
+    if command -v resolvectl >/dev/null 2>&1; then
+        resolvectl revert pvpn0 2>/dev/null || true
+    fi
+    if [ -e /etc/NetworkManager/conf.d/pvpn-dns.conf ]; then
+        rm -f /etc/NetworkManager/conf.d/pvpn-dns.conf
+        systemctl reload NetworkManager 2>/dev/null || true
+        removed_anything=1
+    fi
+    if [ -e /etc/resolv.conf.pvpn.bak ]; then
+        # Restore the direct-backend backup — unless resolv.conf is a
+        # symlink into systemd-resolved's stub, in which case writing
+        # through it would corrupt the stub; then the backup is stale
+        # and is simply dropped.
+        if [ -L /etc/resolv.conf ] && readlink /etc/resolv.conf 2>/dev/null | grep -q 'systemd'; then
+            rm -f /etc/resolv.conf.pvpn.bak
+        else
+            cat /etc/resolv.conf.pvpn.bak > /etc/resolv.conf 2>/dev/null || true
+            rm -f /etc/resolv.conf.pvpn.bak
+        fi
+        removed_anything=1
+    fi
+
+    # Restore sysctls hardened by a previous daemon from the persisted
+    # originals (compact JSON: {"path":"value",...}). Must happen
+    # before --purge deletes /var/lib/pvpn.
+    if [ -f /var/lib/pvpn/sysctl-originals.json ]; then
+        grep -oE '"[^"]+":"[^"]*"' /var/lib/pvpn/sysctl-originals.json 2>/dev/null | while IFS= read -r pair; do
+            p=$(printf '%s' "$pair" | sed -E 's/^"([^"]+)":.*/\1/')
+            v=$(printf '%s' "$pair" | sed -E 's/^"[^"]+":"([^"]*)"$/\1/')
+            if [ -n "$p" ] && [ -w "$p" ]; then
+                printf '%s\n' "$v" > "$p" 2>/dev/null || true
+            fi
+        done || true
+        rm -f /var/lib/pvpn/sysctl-originals.json
+        removed_anything=1
+    fi
+
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet pvpn_killswitch 2>/dev/null || true
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        for prio in 9999 10000; do
+            n=0
+            while [ "$n" -lt 10 ] && ip rule del priority "$prio" 2>/dev/null; do
+                n=$((n + 1))
+            done
+        done
+        ip route flush table 51820 2>/dev/null || true
+        ip -6 route flush table 51820 2>/dev/null || true
+        ip link del pvpn0 2>/dev/null || true
+    fi
+    rm -rf /run/pvpn 2>/dev/null || true
+}
+
+lift_live_state
 
 # --- remove files ------------------------------------------------------------
 
@@ -152,15 +226,18 @@ if [ "$PURGE" -eq 1 ]; then
     # Remove the daemon state directory, which holds the preboot kill
     # switch ruleset, pinned API IPs, and kill-switch state flag. Only
     # purged on --purge so a regular uninstall can keep the state for a
-    # reinstall-later workflow.
+    # reinstall-later workflow. (Live kernel state was already lifted
+    # above, including restoring sysctls from the originals record
+    # that lived in this directory.)
     if [ -d /var/lib/pvpn ]; then
         log "Removing /var/lib/pvpn"
         rm -rf /var/lib/pvpn
+        removed_anything=1
     fi
-    # And tear down any live kill switch table so the unprivileged drop
-    # policy doesn't survive the uninstall.
-    if command -v nft >/dev/null 2>&1; then
-        nft delete table inet pvpn_killswitch 2>/dev/null || true
+    if [ -d /etc/pvpn ]; then
+        log "Removing /etc/pvpn"
+        rm -rf /etc/pvpn
+        removed_anything=1
     fi
 fi
 
@@ -175,10 +252,13 @@ fi
 printf '\033[1;32m✓\033[0m pVPN uninstalled.\n\n'
 if [ $PURGE -eq 0 ]; then
     cat <<EOF
-User config (~/.config/pvpn) and session data (~/.local/share/pvpn)
-were preserved. To wipe them too, re-run with --purge:
+Config (/etc/pvpn) and daemon data (/var/lib/pvpn: session, server
+cache, preboot kill-switch state, pinned API IPs) were preserved, as
+were legacy ~/.config/pvpn and ~/.local/share/pvpn dirs. Live kernel
+state (kill switch, routes, pvpn0, DNS overrides, sysctls) was lifted
+either way. To wipe the preserved files too, re-run with --purge:
 
-  curl -fsSL https://raw.githubusercontent.com/YourDoritos/pVPN/main/uninstall.sh \\
+  curl -fsSL https://raw.githubusercontent.com/FrostCalibr/pVPN/main/uninstall.sh \\
     | sudo bash -s -- --purge
 EOF
 fi

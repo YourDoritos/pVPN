@@ -106,25 +106,32 @@ type statusOutput struct {
 	PlanName       *string `json:"plan_name"`
 	Username       *string `json:"username"`
 	LastError      *string `json:"last_error"`
+	// Supervisor visibility (additive; older daemons report false/0).
+	RetryPending        bool  `json:"retry_pending"`
+	RetryInSec          int64 `json:"retry_in_sec"`
+	BlockedByKillSwitch bool  `json:"blocked_by_killswitch"`
 }
 
 func buildStatusOutput(st *ipc.StatusData) statusOutput {
 	out := statusOutput{
-		State:          canonicalState(st.State),
-		Server:         strPtr(st.Server),
-		ServerIP:       strPtr(st.ServerIP),
-		Country:        strPtr(st.Country),
-		EntryCountry:   strPtr(st.EntryCountry),
-		City:           strPtr(st.City),
-		Protocol:       strPtr(st.Protocol),
-		DurationSec:    st.Duration,
-		RxBytes:        st.RxBytes,
-		TxBytes:        st.TxBytes,
-		HandshakeEpoch: int64Ptr(st.Handshake),
-		ForwardedProto: strPtr(st.ForwardedProto),
-		PlanName:       strPtr(st.PlanName),
-		Username:       strPtr(st.Username),
-		LastError:      strPtr(st.LastError),
+		State:               canonicalState(st.State),
+		Server:              strPtr(st.Server),
+		ServerIP:            strPtr(st.ServerIP),
+		Country:             strPtr(st.Country),
+		EntryCountry:        strPtr(st.EntryCountry),
+		City:                strPtr(st.City),
+		Protocol:            strPtr(st.Protocol),
+		DurationSec:         st.Duration,
+		RxBytes:             st.RxBytes,
+		TxBytes:             st.TxBytes,
+		HandshakeEpoch:      int64Ptr(st.Handshake),
+		ForwardedProto:      strPtr(st.ForwardedProto),
+		PlanName:            strPtr(st.PlanName),
+		Username:            strPtr(st.Username),
+		LastError:           strPtr(st.LastError),
+		RetryPending:        st.RetryPending,
+		RetryInSec:          st.RetryInSec,
+		BlockedByKillSwitch: st.BlockedByKillSwitch,
 	}
 	if st.ForwardedPort > 0 {
 		p := int(st.ForwardedPort)
@@ -444,11 +451,23 @@ func printStatusText(w io.Writer, st *ipc.StatusData) {
 		if st.LastError != "" {
 			fmt.Fprintf(w, "Error:  %s\n", st.LastError)
 		}
+		if st.RetryPending {
+			fmt.Fprintf(w, "Retrying: in %ds (auto-connect supervisor)\n", st.RetryInSec)
+		}
+		if st.BlockedByKillSwitch {
+			fmt.Fprintln(w, "Note:   kill switch is holding non-VPN traffic until the tunnel is up (use 'disconnect' or 'emergency' to lift it)")
+		}
 	case "not_authenticated":
 		fmt.Fprintln(w, "Status: Not logged in")
 		fmt.Fprintln(w, "Run: pvpnctl login <username> <password>")
 	default:
 		fmt.Fprintf(w, "Status: %s\n", state)
+		if st.RetryPending {
+			fmt.Fprintf(w, "Retrying: in %ds (auto-connect supervisor)\n", st.RetryInSec)
+		}
+		if st.BlockedByKillSwitch {
+			fmt.Fprintln(w, "Note:   kill switch is holding non-VPN traffic until the tunnel is up (use 'disconnect' or 'emergency' to lift it)")
+		}
 	}
 }
 

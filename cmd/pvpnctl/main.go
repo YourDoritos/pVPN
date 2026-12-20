@@ -20,6 +20,8 @@ Commands:
   status                  Show VPN connection status
   connect [server]        Connect to a server (name, country, or 'fastest')
   disconnect              Disconnect from VPN
+  emergency               Remove tunnel, routes, kill switch and preboot state (root; see below)
+  doctor [--fix]          Show pVPN's host-state inventory; --fix runs emergency cleanup
   servers                 List available servers
   login <user> <pass>     Login to Proton account
   profiles [list]         List saved connection profiles
@@ -31,6 +33,14 @@ Commands:
   daemon                  Show daemon socket/uptime/killswitch info
   watch                   Stream status/stats events as NDJSON
   help                    Show this help message
+
+Emergency (run as root: sudo pvpnctl emergency):
+  Tears down the pvpn0 interface, the fwmark policy routes/rules (table
+  51820), the inet pvpn_killswitch nftables table, and the persisted
+  preboot kill-switch state, without requiring a reachable daemon. Use it
+  when the kill switch has blackholed the host (e.g. auto-connect failed
+  certificate verification at boot) and plain disconnect cannot recover.
+  Afterwards traffic is unrestricted until the next connect.
 
 Output options (accepted globally or after the command):
   --json, -j              Emit exactly one versioned JSON document
@@ -209,6 +219,14 @@ func (a *app) dispatch(rest []string) *cliError {
 	}
 
 	switch command {
+	case "emergency":
+		// Deliberately outside the daemon-dial group below: emergency must
+		// work when pvpnd is down or wedged.
+		return a.cmdEmergency(args)
+	case "doctor":
+		// Likewise daemon-independent: doctor exists to diagnose a
+		// daemon that may be down or wedged.
+		return a.cmdDoctor(args)
 	case "help":
 		return a.cmdHelp()
 	case "version":

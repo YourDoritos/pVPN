@@ -112,6 +112,10 @@ func TestConnectDisconnectRace_CancelledConnectNeverPublishesConn(t *testing.T) 
 
 	d := New(config.DefaultConfig(), client, nil)
 	defer d.cancel()
+	// The cancelled connect never publishes a connection, so disconnect
+	// takes the nil-connection emergency-cleanup path; stub it so the test
+	// never touches host network state.
+	d.emergencyCleanup = func() error { return nil }
 
 	d.mu.Lock()
 	d.serverList = []api.LogicalServer{
@@ -269,6 +273,9 @@ func TestDaemon_ConnectDisconnectStatusRaceStress(t *testing.T) {
 	client.SetBaseURL(srv.URL)
 	d := New(config.DefaultConfig(), client, nil)
 	defer d.cancel()
+	// Nil-connection disconnects run emergency cleanup; stub it out so the
+	// stress test never touches host network state.
+	d.emergencyCleanup = func() error { return nil }
 	d.mu.Lock()
 	d.serverList = []api.LogicalServer{
 		{Name: "DE#1", ExitCountry: "DE", Status: 1, Servers: []api.PhysicalServer{{EntryIP: "198.51.100.1", Status: 1}}},

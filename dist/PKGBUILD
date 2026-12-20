@@ -4,13 +4,22 @@ pkgver=0.2.10
 pkgrel=1
 pkgdesc='Proton VPN client with TUI for Linux (WireGuard + Stealth)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/YourDoritos/pVPN'
+# This fork (FrostCalibr/pVPN) is the source of truth for this repo:
+# it carries diverged features (emergency/doctor, auto-connect
+# supervisor, kill-switch reconciliation) upstream releases lack.
+# The AUR pvpn-go package itself is still published from upstream
+# (see the aur-publish guard in release.yml); when building from
+# this repo, bump pkgver to a fork tag and run `updpkgsums` so the
+# checksum below matches the fork tarball.
+url='https://github.com/FrostCalibr/pVPN'
 license=('GPL-3.0-or-later')
 depends=('glibc')
 # The server list renders country flags as Unicode regional indicator
 # pairs, so whether they appear depends entirely on the terminal font.
 # On a base Arch install nothing covers that range (issue #2).
-optdepends=('noto-fonts-emoji: country flag glyphs in the server list')
+# Keep optdepends on one line: the aur-publish job derives .SRCINFO
+# from it with a single-line sed pattern.
+optdepends=('noto-fonts-emoji: country flag glyphs in the server list' 'nftables: kill switch support (required for the preboot unit)')
 makedepends=('go>=1.26' 'git')
 install=pvpn-go.install
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/v${pkgver}.tar.gz")

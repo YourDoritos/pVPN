@@ -575,6 +575,48 @@ func (c *Connection) SetKillSwitch(enable bool) error {
 	return nil
 }
 
+// EnsureKillSwitch (re)installs the kill switch for the live tunnel
+// using the server IP and pinned API IPs the tunnel was built with.
+// It is the repair half of the daemon reconciler: if the kernel table
+// vanished under a healthy tunnel (firewall reload, nftables restart),
+// Enable atomically recreates it. Harmless to call when the table is
+// already present (a single atomic replace), but callers should check
+// KillSwitchPresent first to avoid rewriting preboot state every tick.
+func (c *Connection) EnsureKillSwitch() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	serverIP := net.ParseIP(c.info.ServerIP)
+	if serverIP == nil {
+		return fmt.Errorf("no active connection server IP")
+	}
+	ks := c.ks
+	if ks == nil {
+		var err error
+		ks, err = NewKillSwitch()
+		if err != nil {
+			return err
+		}
+		c.ks = ks
+	}
+	var apiIPs []net.IP
+	for _, s := range c.client.PinnedAPIIPs() {
+		if ip := net.ParseIP(s); ip != nil {
+			apiIPs = append(apiIPs, ip)
+		}
+	}
+	if len(apiIPs) == 0 {
+		if resolved, err := ResolveAPIHosts(c.client.BaseURL()); err == nil {
+			apiIPs = resolved
+		}
+	}
+	if err := ks.Enable(serverIP, apiIPs); err != nil {
+		return err
+	}
+	c.lastKillSwitch = true
+	return nil
+}
+
 // EnableReconnect enables automatic reconnection with exponential backoff.
 // Must be called before Connect. On disconnect due to error (not user-initiated),
 // the connection will automatically retry.
@@ -1017,6 +1059,16 @@ func (c *Connection) waitForNetwork(ctx context.Context, timeout time.Duration) 
 	}
 }
 
+// HasDefaultRoute reports whether the main routing table has a default
+// route with a gateway — i.e. the physical network is actually usable
+// right now (WiFi associated + DHCP done), as opposed to merely
+// ordered-before-us in systemd. Exported for the daemon's boot-time
+// supervisor, which must not burn its first connect attempt (and its
+// certificate request) before this is true.
+func HasDefaultRoute() bool {
+	return hasDefaultRoute()
+}
+
 // hasDefaultRoute checks the main routing table (254) for a default route
 // with a gateway. This is a lightweight netlink check — no traffic is sent.
 func hasDefaultRoute() bool {
@@ -1108,6 +1160,14 @@ func (c *Connection) teardown(keepKillSwitch ...bool) error {
 		c.mu.Lock()
 		c.ks = nil
 		c.mu.Unlock()
+	} else if ks == nil && !preserveKS {
+		// No live KillSwitch object, but a preboot/runtime table may still
+		// be loaded (e.g. loaded by pvpn-preboot-killswitch.service at boot
+		// and the connect failed before NewConnection owned it). A full
+		// teardown must not leave that default-drop table behind.
+		if err := DisableOrphanedKillSwitch(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("disable orphaned kill switch: %w", err)
+		}
 	}
 
 	if ifIndex > 0 && dnsBackend != nil {

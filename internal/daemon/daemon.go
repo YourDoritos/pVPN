@@ -105,6 +105,39 @@ type Daemon struct {
 	initBackoff     time.Duration
 	initNextAttempt time.Time
 
+	// initFailed records that the last initSession attempt failed with
+	// a server-list-relevant error (typically GetVPNInfo). It widens
+	// the retry condition beyond "server list empty": with a cached
+	// list seeded at boot, a failed *validation* used to be invisible
+	// to retryInitSessionIfStuck forever. Guarded by mu.
+	initFailed bool
+
+	// Auto-connect supervisor state (guarded by mu). The supervisor
+	// retries a failed auto-connect indefinitely with exponential
+	// backoff (30s doubling to 5m, honoring Retry-After) until it
+	// succeeds, the user disconnects/logs out, or the failure is a
+	// permanent auth death. This replaces the one-shot boot attempt
+	// that gave up permanently when WiFi/DHCP/clock weren't ready —
+	// the exact sequence that left the preboot kill switch loaded
+	// with no tunnel and no recourse.
+	//
+	// userStopped is the user's explicit "stay disconnected" intent
+	// (cmdDisconnect/cmdLogout/permanent failure). It stops the
+	// supervisor and tells the reconciler the kill switch is NOT
+	// desired. Cleared by a fresh connect/login/supervisor start.
+	autoRetryActive      bool
+	autoRetryInFlight    bool
+	autoRetryNextAt      time.Time
+	autoRetrySince       time.Time
+	autoRetryLastAttempt time.Time
+	autoBackoff          time.Duration
+	userStopped          bool
+
+	// Hooks (indirected for tests; production defaults set in New).
+	hasDefaultRouteFn   func() bool
+	killSwitchPresentFn func() bool
+	restorePrebootFn    func() (bool, error)
+
 	// serverCache persists the logical server list across restarts. Set
 	// in Run; nil in tests, which keeps them independent of on-disk
 	// state.
@@ -132,23 +165,34 @@ type Daemon struct {
 	connectingCountry string
 	connectingEntry   string
 	lastError         string
+
+	// emergencyCleanup tears down orphaned kill switch state when a
+	// disconnect arrives with no live connection (see cmdDisconnect).
+	// Indirected so tests never touch the host network.
+	emergencyCleanup func() error
 }
 
 // New creates a new daemon instance.
 func New(cfg *config.Config, client *api.Client, store *api.SessionStore) *Daemon {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Daemon{
-		cfg:          cfg,
-		client:       client,
-		store:        store,
-		clients:      make(map[*ipc.Conn]*clientState),
-		maxClients:   defaultMaxClients,
-		frameTimeout: ipcFrameReadTimeout,
-		sessionReady: make(chan struct{}),
-		ctx:          ctx,
-		cancel:       cancel,
-		startedAt:    time.Now(),
-		version:      "dev",
+		cfg:               cfg,
+		client:            client,
+		store:             store,
+		clients:           make(map[*ipc.Conn]*clientState),
+		maxClients:        defaultMaxClients,
+		frameTimeout:      ipcFrameReadTimeout,
+		sessionReady:      make(chan struct{}),
+		ctx:               ctx,
+		cancel:            cancel,
+		startedAt:         time.Now(),
+		version:           "dev",
+		emergencyCleanup:  vpn.EmergencyCleanup,
+		hasDefaultRouteFn: vpn.HasDefaultRoute,
+		// KillSwitchPresent shells out to nft; indirection keeps the
+		// reconciler unit-testable without touching the host.
+		killSwitchPresentFn: vpn.KillSwitchPresent,
+		restorePrebootFn:    vpn.RestorePrebootKillSwitch,
 	}
 }
 
@@ -255,8 +299,16 @@ func (d *Daemon) Run(socketPath string) error {
 		d.noteInitResult(d.initSession())
 	}()
 
-	// Auto-connect if configured
+	// Auto-connect if configured: arm the supervisor (it performs the
+	// first attempt itself once session init has signalled, a default
+	// route exists, and any retry pacing has elapsed).
 	go d.autoConnect()
+
+	// Timer-driven retry + reconciliation loop. Retries used to depend
+	// entirely on netlink/wake events firing *after* a backoff gate
+	// opened; events arriving inside the gate were dropped and never
+	// re-fired. This loop checks due work every second regardless.
+	go d.retryLoop()
 
 	// Accept IPC clients
 	for {
@@ -315,6 +367,23 @@ func (d *Daemon) Stop() {
 	}
 	d.connectMu.Unlock()
 
+	if conn == nil {
+		// Explicit stop with no live tunnel: lift orphaned kill switch
+		// state instead of preserving it. ForceCleanup deliberately
+		// preserves the preboot table (correct at *startup*, where the
+		// oneshot just loaded it) — but a user stopping the daemon
+		// while wedged (failed auto-connect, table loaded, no
+		// Connection to tear down) must not be left blackholed by
+		// `systemctl stop pvpnd`. A crash never reaches here, so the
+		// fail-closed guarantee for crashes is unchanged.
+		cleanup := d.emergencyCleanup
+		if cleanup != nil {
+			if err := cleanup(); err != nil {
+				log.Printf("Stop: emergency cleanup of orphaned state failed: %v", err)
+			}
+			return
+		}
+	}
 	vpn.ForceCleanup()
 }
 
@@ -416,8 +485,10 @@ func (d *Daemon) noteInitResult(err error) {
 	if err == nil {
 		d.initBackoff = 0
 		d.initNextAttempt = time.Time{}
+		d.initFailed = false
 		return
 	}
+	d.initFailed = true
 
 	wait := d.initBackoff * 2
 	if wait < initRetryMin {
@@ -439,17 +510,301 @@ func (d *Daemon) noteInitResult(err error) {
 	d.initNextAttempt = time.Now().Add(wait)
 }
 
+// Auto-connect supervisor tuning. Retries are deliberately patient:
+// every attempt costs a Proton certificate request (the most
+// aggressively rate-limited call the client makes), so the floor is
+// 30s between attempts, doubling to a 5-minute cap — the same shape
+// doReconnect already uses for an established tunnel.
+const (
+	autoRetryMin      = 30 * time.Second
+	autoRetryMax      = 5 * time.Minute
+	autoRouteGateWait = 2 * time.Minute // after this, attempt even with no default route seen
+	reconcileEvery    = 30 * time.Second
+)
+
+var errNoSuitableServer = errors.New("no suitable server found")
+
 func (d *Daemon) autoConnect() {
 	if !d.autoConnectEnabled() {
 		return
 	}
-	// Wait for session init to finish (no fixed timeout — just wait for the signal)
-	select {
-	case <-d.sessionReady:
-	case <-d.ctx.Done():
+	d.activateAutoRetry()
+}
+
+// activateAutoRetry (re)arms the supervisor. Idempotent: arming an
+// already-armed supervisor does not disturb its schedule.
+func (d *Daemon) activateAutoRetry() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.userStopped = false
+	if d.autoRetryActive {
 		return
 	}
-	d.doAutoConnect()
+	d.autoRetryActive = true
+	d.autoRetrySince = time.Now()
+	d.autoRetryNextAt = time.Now()
+}
+
+// stopAutoRetry disarms the supervisor and records explicit user
+// intent to stay disconnected (disconnect/logout/permanent failure).
+func (d *Daemon) stopAutoRetryLocked() {
+	d.autoRetryActive = false
+	d.autoRetryNextAt = time.Time{}
+	d.autoRetrySince = time.Time{}
+	d.autoBackoff = 0
+	d.userStopped = true
+}
+
+// isPermanentConnectError reports failures retrying cannot fix:
+// a dead session (revoked refresh token, disabled account, ...) or
+// no suitable server. Everything else at boot — network unreachable,
+// DNS failure, TLS/clock verification, timeouts, 5xx, rate limits —
+// is transient: the environment that caused it (WiFi association,
+// DHCP, time sync) routinely fixes itself minutes later.
+func isPermanentConnectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errNoSuitableServer) {
+		return true
+	}
+	var reqErr *api.RequestError
+	if errors.As(err, &reqErr) {
+		return reqErr.IsAuthError()
+	}
+	return false
+}
+
+// retryLoop is the timer-driven heartbeat: every second it checks
+// whether init-retry or auto-retry work is due (previously this
+// depended entirely on netlink/wake events arriving after a backoff
+// gate opened — events inside the gate were dropped forever), and
+// every reconcileEvery it repairs drift between the kill switch the
+// config wants and the one the kernel actually has.
+func (d *Daemon) retryLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var sinceReconcile time.Duration
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-ticker.C:
+			d.retryInitSessionIfStuck()
+			d.supervisorTick()
+			sinceReconcile += time.Second
+			if sinceReconcile >= reconcileEvery {
+				sinceReconcile = 0
+				d.reconcileKillSwitchTick()
+			}
+		}
+	}
+}
+
+// supervisorTick starts one auto-connect attempt when the schedule is
+// due. The attempt itself runs in its own goroutine so the tick loop
+// stays responsive; autoRetryInFlight single-flights attempts.
+func (d *Daemon) supervisorTick() {
+	// Session init must have signalled at least once (success or
+	// failure — sessionReady closes either way, deliberately).
+	select {
+	case <-d.sessionReady:
+	default:
+		return
+	}
+
+	now := time.Now()
+	d.mu.Lock()
+	if !d.autoRetryActive || d.userStopped || d.autoRetryInFlight || d.connectInFlight || d.conn != nil {
+		d.mu.Unlock()
+		return
+	}
+	if !d.autoRetryNextAt.IsZero() && now.Before(d.autoRetryNextAt) {
+		d.mu.Unlock()
+		return
+	}
+	since := d.autoRetrySince
+	d.mu.Unlock()
+
+	// Gate on reality, not systemd ordering: network-online.target
+	// only means the network stack started, not that WiFi has
+	// associated and DHCP has produced a default route. Burning the
+	// first attempt (and a rate-limited cert request) before a route
+	// exists is what wedged boots permanently. Wait — without
+	// consuming backoff — until a route appears; after
+	// autoRouteGateWait, attempt anyway in case the route check is
+	// unsuitable for the setup (exotic routing, proxy-only).
+	if fn := d.hasDefaultRouteFn; fn != nil && !fn() && time.Since(since) < autoRouteGateWait {
+		return
+	}
+
+	d.mu.Lock()
+	if !d.autoRetryActive || d.userStopped || d.autoRetryInFlight {
+		d.mu.Unlock()
+		return
+	}
+	d.autoRetryInFlight = true
+	d.autoRetryLastAttempt = now
+	d.mu.Unlock()
+
+	go func() {
+		attempted, err := d.attemptAutoConnect()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.autoRetryInFlight = false
+		if !d.autoRetryActive || d.userStopped {
+			return // disconnected/logged out mid-attempt
+		}
+		if !attempted {
+			// Nothing to attempt yet (not authenticated / no servers
+			// loaded / a connection appeared). Re-check shortly;
+			// login/init-retry will arm the real work.
+			d.autoRetryNextAt = time.Now().Add(5 * time.Second)
+			return
+		}
+		if err == nil {
+			d.autoRetryActive = false
+			d.autoRetryNextAt = time.Time{}
+			d.autoRetrySince = time.Time{}
+			d.autoBackoff = 0
+			return
+		}
+		if isPermanentConnectError(err) {
+			log.Printf("Auto-connect: permanent failure, giving up retrying until next login/connect: %v", err)
+			d.stopAutoRetryLocked()
+			return
+		}
+		wait := d.nextAutoBackoffLocked(err)
+		d.autoRetryNextAt = time.Now().Add(wait)
+		log.Printf("Auto-connect failed (%v); retrying in %s", err, wait.Round(time.Second))
+	}()
+}
+
+// nextAutoBackoffLocked computes the pause before the next attempt:
+// exponential from autoRetryMin to autoRetryMax, stretched to the
+// server's Retry-After (minimum 2m) when rate-limited. Caller holds mu.
+func (d *Daemon) nextAutoBackoffLocked(err error) time.Duration {
+	wait := d.autoBackoff * 2
+	if wait < autoRetryMin {
+		wait = autoRetryMin
+	}
+	if api.IsRateLimit(err) {
+		if ra := api.RetryAfter(err); ra > wait {
+			wait = ra
+		}
+		if wait < 2*time.Minute {
+			wait = 2 * time.Minute
+		}
+	}
+	if wait > autoRetryMax && !api.IsRateLimit(err) {
+		wait = autoRetryMax
+	}
+	// Store the capped value as the base for the next doubling so a
+	// long Retry-After doesn't poison later non-rate-limit backoffs.
+	d.autoBackoff = wait
+	if d.autoBackoff > autoRetryMax {
+		d.autoBackoff = autoRetryMax
+	}
+	return wait
+}
+
+// nudgeAutoRetry pulls a pending attempt sooner after a network/wake
+// event, respecting the autoRetryMin floor since the last attempt
+// and Proton's rate-limit cooldown. This is what makes WiFi joining
+// (or finishing joining) recover within seconds instead of waiting
+// out a backoff that was computed while the interface was down.
+func (d *Daemon) nudgeAutoRetry() {
+	if d.client != nil && d.client.RateLimitedFor() > 0 {
+		return
+	}
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.autoRetryActive || d.userStopped || d.autoRetryInFlight {
+		return
+	}
+	if !d.autoRetryLastAttempt.IsZero() && now.Sub(d.autoRetryLastAttempt) < autoRetryMin {
+		return
+	}
+	soon := now.Add(2 * time.Second)
+	if d.autoRetryNextAt.After(soon) {
+		d.autoRetryNextAt = soon
+	}
+}
+
+// reconcileKillSwitchTick repairs drift between the kill switch the
+// configuration wants and the table the kernel actually has:
+//
+//   - tunnel up, wanted, table missing (firewall flushed nftables):
+//     reinstall it for the live tunnel;
+//   - no tunnel, wanted, table missing: reload the persisted preboot
+//     ruleset (last known-good policy);
+//   - not wanted (kill switch off, or user explicitly disconnected /
+//     logged out) but a table is present: remove the orphan — this is
+//     the wedged-boot blackhole, repaired without human intervention
+//     if every other path missed it.
+//
+// Desired = config kill switch on AND no explicit user stop. At boot
+// userStopped is false, so a preboot table with auto-connect disabled
+// is preserved (fail-closed); an explicit disconnect flips
+// userStopped and the next tick lifts any leftover.
+func (d *Daemon) reconcileKillSwitchTick() {
+	d.cfgMu.RLock()
+	ksEnabled := d.cfg.Connection.KillSwitch
+	d.cfgMu.RUnlock()
+
+	d.mu.RLock()
+	conn := d.conn
+	desired := ksEnabled && !d.userStopped
+	d.mu.RUnlock()
+
+	presentFn := d.killSwitchPresentFn
+	if presentFn == nil {
+		presentFn = vpn.KillSwitchPresent
+	}
+	present := presentFn()
+
+	if conn != nil {
+		st := conn.State()
+		switch {
+		case desired && !present && (st == vpn.StateConnected || st == vpn.StateReconnecting || st == vpn.StateConnecting):
+			log.Printf("Reconciler: kill switch table missing under live tunnel — reinstalling")
+			if err := conn.EnsureKillSwitch(); err != nil {
+				log.Printf("Reconciler: reinstall kill switch: %v", err)
+			}
+		case !desired && present:
+			log.Printf("Reconciler: kill switch no longer desired — disabling on live connection")
+			if err := conn.SetKillSwitch(false); err != nil {
+				log.Printf("Reconciler: disable kill switch: %v", err)
+			}
+		}
+		return
+	}
+
+	switch {
+	case desired && !present:
+		restoreFn := d.restorePrebootFn
+		if restoreFn == nil {
+			restoreFn = vpn.RestorePrebootKillSwitch
+		}
+		attempted, err := restoreFn()
+		if attempted {
+			if err != nil {
+				log.Printf("Reconciler: restore preboot kill switch: %v", err)
+			} else {
+				log.Printf("Reconciler: restored preboot kill switch table")
+			}
+		}
+	case !desired && present:
+		log.Printf("Reconciler: orphaned kill switch table present with no tunnel — removing")
+		cleanup := d.emergencyCleanup
+		if cleanup == nil {
+			cleanup = vpn.EmergencyCleanup
+		}
+		if err := cleanup(); err != nil {
+			log.Printf("Reconciler: orphan cleanup: %v", err)
+		}
+	}
 }
 
 func (d *Daemon) autoConnectEnabled() bool {
@@ -458,11 +813,13 @@ func (d *Daemon) autoConnectEnabled() bool {
 	return d.cfg.Connection.AutoConnect
 }
 
-// doAutoConnect runs the auto-connect logic assuming session init has
-// already completed. Split from autoConnect so a successful late
-// initSession recovery (see retryInitSessionIfStuck) can re-trigger
-// it without waiting on sessionReady, which is already closed.
-func (d *Daemon) doAutoConnect() {
+// attemptAutoConnect performs one auto-connect attempt and reports
+// whether an attempt actually consumed a connect (attempted) and its
+// error, so the supervisor can schedule retries. Split from the old
+// one-shot doAutoConnect: a successful late initSession recovery
+// re-arms the supervisor (see retryInitSessionIfStuck) instead of
+// calling this directly.
+func (d *Daemon) attemptAutoConnect() (bool, error) {
 	d.mu.RLock()
 	authenticated := d.client.IsAuthenticated()
 	servers := d.serverList
@@ -470,7 +827,7 @@ func (d *Daemon) doAutoConnect() {
 	d.mu.RUnlock()
 
 	if !authenticated || len(servers) == 0 || conn != nil {
-		return
+		return false, nil
 	}
 
 	// Smart auto-connect: use last country + saved filters to find best server
@@ -507,7 +864,7 @@ func (d *Daemon) doAutoConnect() {
 	}
 	if server == nil {
 		log.Printf("Auto-connect: no suitable server found")
-		return
+		return true, errNoSuitableServer
 	}
 
 	log.Printf("Auto-connecting to %s (%s)...", server.Name, server.ExitCountry)
@@ -547,6 +904,7 @@ func (d *Daemon) doAutoConnect() {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("Auto-connect failed: %v", err)
 	}
+	return true, err
 }
 
 func (d *Daemon) registerClient(c *ipc.Conn) (*clientState, bool) {
@@ -694,7 +1052,14 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 	lastError := d.lastError
 	authenticated := d.client.IsAuthenticated()
 	vpnInfo := d.vpnInfo
+	retryActive := d.autoRetryActive
+	retryNextAt := d.autoRetryNextAt
+	userStopped := d.userStopped
 	d.mu.RUnlock()
+
+	d.cfgMu.RLock()
+	ksEnabled := d.cfg.Connection.KillSwitch
+	d.cfgMu.RUnlock()
 
 	data := ipc.StatusData{State: "Disconnected"}
 
@@ -750,6 +1115,24 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 		// published. Surface the real reason instead of Disconnected.
 		data.State = "Error"
 		data.LastError = lastError
+	}
+
+	// Supervisor visibility: between attempts the state above reads
+	// Error (or Disconnected before the first failure). Say plainly
+	// that a retry is owed and when, and that the kill switch is
+	// holding traffic meanwhile — the wedged-boot blackhole used to
+	// present as a bare "Disconnected" with no hint anything was
+	// being held or retried.
+	if conn == nil && !inFlight {
+		if retryActive {
+			data.RetryPending = true
+			if secs := time.Until(retryNextAt).Seconds(); secs > 0 {
+				data.RetryInSec = int64(secs)
+			}
+		}
+		if ksEnabled && !userStopped {
+			data.BlockedByKillSwitch = true
+		}
 	}
 
 	return &ipc.Response{OK: true, Data: ipc.MarshalData(data)}
@@ -850,6 +1233,15 @@ func (d *Daemon) cmdConnect(params json.RawMessage) *ipc.Response {
 	d.connectingCountry = server.ExitCountry
 	d.connectingEntry = server.EntryCountry
 	d.lastError = ""
+	// A manual connect supersedes the auto-connect supervisor: the
+	// supervisor must not later surprise-connect to a *different*
+	// server than the one the user just picked. Manual failures
+	// surface as Error for the user to retry explicitly.
+	d.userStopped = false
+	d.autoRetryActive = false
+	d.autoRetryNextAt = time.Time{}
+	d.autoRetrySince = time.Time{}
+	d.autoBackoff = 0
 	d.mu.Unlock()
 
 	// Connect in background, return immediately. The doConnect context
@@ -1177,11 +1569,37 @@ func (d *Daemon) cmdDisconnect() *ipc.Response {
 	d.connectingCountry = ""
 	d.connectingEntry = ""
 	d.lastError = ""
+	// Explicit user intent to stay disconnected: stop the supervisor
+	// so it cannot reconnect seconds later, and mark the kill switch
+	// undesired for the reconciler.
+	d.stopAutoRetryLocked()
 	d.mu.Unlock()
 
 	ack := ipc.DisconnectAck{Action: "disconnect", State: "Disconnected"}
 
 	if conn == nil {
+		// No live connection — but orphaned state can still be blackholing
+		// the host: pvpn-preboot-killswitch.service loads inet
+		// pvpn_killswitch at boot, and if auto-connect then failed before a
+		// Connection existed (e.g. certificate verification), nothing ever
+		// tore it down. Reporting Disconnected while leaving that table
+		// loaded would strand the user with no network and no recourse
+		// short of manual nft/ip surgery, so disconnect also runs the
+		// unconditional emergency cleanup in that case.
+		cleanup := d.emergencyCleanup
+		if cleanup == nil {
+			cleanup = vpn.EmergencyCleanup
+		}
+		if err := cleanup(); err != nil {
+			d.mu.Lock()
+			d.lastError = err.Error()
+			d.mu.Unlock()
+			return &ipc.Response{
+				OK:    false,
+				Code:  ipc.CodeDisconnectFailed,
+				Error: fmt.Sprintf("emergency cleanup of orphaned kill switch state failed: %v", err),
+			}
+		}
 		return &ipc.Response{OK: true, Data: ipc.MarshalData(ack)}
 	}
 
@@ -1251,6 +1669,13 @@ func (d *Daemon) cmdLogin(params json.RawMessage) *ipc.Response {
 	d.lastError = ""
 	d.mu.Unlock()
 
+	// A fresh login is fresh intent to be connected: arm the
+	// supervisor so auto-connect proceeds even if this login's init
+	// raced a still-warming network (the supervisor retries).
+	if d.autoConnectEnabled() {
+		d.activateAutoRetry()
+	}
+
 	return &ipc.Response{OK: true}
 }
 
@@ -1305,10 +1730,34 @@ func (d *Daemon) cmdLogout() *ipc.Response {
 	d.client.SetSession("", "", "")
 	d.vpnInfo = nil
 	d.serverList = nil
+	// Logout is explicit stop intent: disarm the supervisor so it
+	// cannot reconnect (or keep the kill switch desired) afterwards.
+	d.stopAutoRetryLocked()
 	d.mu.Unlock()
 
 	if conn != nil {
 		conn.Disconnect()
+	} else {
+		// No live connection to tear down — but an orphaned preboot
+		// kill switch table may still be holding all traffic, and
+		// logout must not strand the host with it (previously logout
+		// left the table AND the preboot flag behind, so the next
+		// boot reinstated the lockout with no session to connect).
+		cleanup := d.emergencyCleanup
+		if cleanup == nil {
+			cleanup = vpn.EmergencyCleanup
+		}
+		if err := cleanup(); err != nil {
+			log.Printf("Logout: orphaned kill switch cleanup failed: %v", err)
+			d.mu.Lock()
+			d.lastError = err.Error()
+			d.mu.Unlock()
+			return &ipc.Response{
+				OK:    false,
+				Code:  ipc.CodeDisconnectFailed,
+				Error: fmt.Sprintf("cleanup of orphaned kill switch state during logout failed: %v", err),
+			}
+		}
 	}
 
 	// Delete session file
@@ -1344,6 +1793,13 @@ func (d *Daemon) cmdSettings(params json.RawMessage) *ipc.Response {
 			} else {
 				log.Printf("Kill switch %s on live connection", map[bool]string{true: "enabled", false: "disabled"}[newKS])
 			}
+		} else if conn == nil && !newKS {
+			// No live connection to toggle — but an orphaned preboot /
+			// runtime table may be holding traffic right now. Turning
+			// the kill switch off in settings must lift it immediately,
+			// not silently wait for a daemon restart to reconcile.
+			vpn.ReconcileKillSwitch(false)
+			log.Printf("Kill switch disabled with no live connection — orphaned state cleared")
 		}
 	}
 
@@ -1371,6 +1827,7 @@ func (d *Daemon) onSystemWake() {
 	d.mu.RUnlock()
 
 	if conn == nil {
+		d.nudgeAutoRetry()
 		return
 	}
 
@@ -1398,6 +1855,10 @@ func (d *Daemon) onNetworkChange() {
 	d.mu.RUnlock()
 
 	if conn == nil {
+		// No tunnel: a pending auto-connect may be owed (boot race).
+		// Pull its next attempt sooner — WiFi joining is exactly the
+		// event that makes a previously-unreachable network usable.
+		d.nudgeAutoRetry()
 		return
 	}
 	conn.RefreshLANSnapshot()
@@ -1414,7 +1875,10 @@ func (d *Daemon) onNetworkChange() {
 // We re-run initSession when:
 //   - the session is still authenticated (so we have something to
 //     restore), and
-//   - serverList is empty (we never got past the initial fetch), and
+//   - serverList is empty (we never got past the initial fetch) OR
+//     the last validation failed (initFailed — the cached-list case,
+//     where a failed GetVPNInfo previously left the daemon stuck
+//     forever because the list was non-empty), and
 //   - no VPN is up (we don't want to interfere with a live tunnel).
 //
 // initSessionMu.TryLock prevents a flurry of WiFi link events from
@@ -1422,14 +1886,15 @@ func (d *Daemon) onNetworkChange() {
 // the next event becomes a no-op and the in-flight call will see the
 // fresh network state itself.
 //
-// On a successful recovery we also kick autoConnect once: the original
-// goroutine has already returned (sessionReady fired with no servers),
-// so without this the user would have to connect manually even with
-// AutoConnect enabled.
+// This is called both from netlink/wake events and from the 1s retry
+// loop, so a backoff expiring with no further network events still
+// fires. On a successful recovery we arm the auto-connect supervisor
+// (which retries patiently on its own schedule) instead of firing a
+// single attempt.
 func (d *Daemon) retryInitSessionIfStuck() {
 	d.mu.RLock()
 	needsRetry := d.client.IsAuthenticated() &&
-		len(d.serverList) == 0 &&
+		(len(d.serverList) == 0 || d.initFailed) &&
 		d.conn == nil
 	nextAttempt := d.initNextAttempt
 	d.mu.RUnlock()
@@ -1462,7 +1927,7 @@ func (d *Daemon) retryInitSessionIfStuck() {
 		// Re-check under the lock: the attempt we queued behind may have
 		// already succeeded, making this one redundant.
 		d.mu.RLock()
-		stillStuck := len(d.serverList) == 0 && d.conn == nil
+		stillStuck := (len(d.serverList) == 0 || d.initFailed) && d.conn == nil
 		d.mu.RUnlock()
 		if !stillStuck {
 			return
@@ -1472,10 +1937,10 @@ func (d *Daemon) retryInitSessionIfStuck() {
 		d.noteInitResult(d.initSession())
 
 		d.mu.RLock()
-		recovered := len(d.serverList) > 0 && d.conn == nil
+		recovered := len(d.serverList) > 0 && d.conn == nil && !d.initFailed
 		d.mu.RUnlock()
 		if recovered && d.autoConnectEnabled() {
-			go d.doAutoConnect()
+			d.activateAutoRetry()
 		}
 	}()
 }

@@ -122,11 +122,31 @@ func (m *StatusModel) SetFromDaemonStatus(data *ipc.StatusData) {
 	case "Reconnecting":
 		m.SetReconnecting()
 	case "Disconnected":
-		m.SetDisconnected()
+		if data.RetryPending || data.BlockedByKillSwitch {
+			// Not a plain disconnected: the supervisor owes a retry
+			// and/or the kill switch is holding traffic. Show that
+			// instead of a calm "Disconnected".
+			msg := "disconnected"
+			if data.RetryPending {
+				msg += " — retrying automatically"
+			}
+			if data.BlockedByKillSwitch {
+				msg += " (kill switch holding traffic)"
+			}
+			m.SetError(fmt.Errorf("%s", msg))
+		} else {
+			m.SetDisconnected()
+		}
 	case "Error":
 		msg := data.LastError
 		if msg == "" {
 			msg = "connection error"
+		}
+		if data.RetryPending {
+			msg += " — retrying automatically"
+		}
+		if data.BlockedByKillSwitch {
+			msg += " (kill switch holding traffic)"
 		}
 		m.SetError(fmt.Errorf("%s", msg))
 	}

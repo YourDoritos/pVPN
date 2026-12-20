@@ -129,6 +129,16 @@ type StatusData struct {
 	City        string `json:"city,omitempty"`
 	ConnectedAt string `json:"connected_at,omitempty"` // RFC3339 UTC
 	LastError   string `json:"last_error,omitempty"`
+	// RetryPending/RetryInSec report the daemon's auto-connect
+	// supervisor: a connect is owed and will be retried in roughly
+	// RetryInSec seconds. BlockedByKillSwitch means the kill switch
+	// is engaged (by config intent) while no tunnel is up, so plain
+	// traffic is being held — the wedged-boot state, now visible
+	// instead of a bare Disconnected. Appended + omitempty so older
+	// clients/daemons interoperate unchanged.
+	RetryPending        bool  `json:"retry_pending,omitempty"`
+	RetryInSec          int64 `json:"retry_in_sec,omitempty"`
+	BlockedByKillSwitch bool  `json:"blocked_by_killswitch,omitempty"`
 }
 
 // ConnectAck is returned by the daemon as soon as a connect request has

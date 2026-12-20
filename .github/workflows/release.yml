@@ -69,6 +69,10 @@ jobs:
     needs: release
     # Only publish to AUR from the upstream repo — forks don't have the
     # AUR_SSH_KEY secret and shouldn't push to the upstream AUR package.
+    # The fork's PKGBUILD points at FrostCalibr/pVPN for building from
+    # this repo directly; this job (and its upstream URLs below) runs
+    # only on YourDoritos/pVPN, which owns the pvpn-go AUR package.
+    # The release-asset job above runs on any repo that tags v*.
     if: github.repository == 'YourDoritos/pVPN'
     steps:
       - uses: actions/checkout@v7

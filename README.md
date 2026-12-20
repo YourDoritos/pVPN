@@ -96,7 +96,7 @@ as your user and talk to the daemon over a Unix socket guarded by the
 ### One-liner (any Linux distro)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/YourDoritos/pVPN/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/FrostCalibr/pVPN/main/install.sh | sudo bash
 ```
 
 This fetches the latest prebuilt binaries from the GitHub release, verifies
@@ -107,7 +107,7 @@ automatically — open a new shell (or run `newgrp pvpn`) to pick it up.
 Pin a specific version:
 
 ```bash
-PVPN_VERSION=v0.2.0 curl -fsSL https://raw.githubusercontent.com/YourDoritos/pVPN/main/install.sh | sudo -E bash
+PVPN_VERSION=v0.2.0 curl -fsSL https://raw.githubusercontent.com/FrostCalibr/pVPN/main/install.sh | sudo -E bash
 ```
 
 ### AUR (Arch Linux)
@@ -170,13 +170,19 @@ Alternatively, you can also add it to your package list (you will need to create
 
 Requires Go 1.26+ (see `go.mod`).
 
+`make install` installs the same file set as `install.sh` (all three
+binaries plus `pvpnd.service`, `pvpn-preboot-killswitch.service`, and
+the systemd-time-wait-sync drop-in) but deliberately does not enable
+anything or create the group — those steps are yours:
+
 ```bash
-git clone https://github.com/YourDoritos/pVPN.git
+git clone https://github.com/FrostCalibr/pVPN.git
 cd pVPN
 sudo make install
 sudo groupadd -r pvpn   # unprivileged IPC access
 sudo usermod -aG pvpn $USER
 sudo systemctl daemon-reload
+sudo systemctl enable pvpn-preboot-killswitch.service  # self-gates on killswitch.state
 sudo systemctl enable --now pvpnd
 # open a new shell (or: newgrp pvpn)
 pvpn
@@ -185,13 +191,18 @@ pvpn
 ### Uninstall
 
 ```bash
-# One-liner (preserves ~/.config/pvpn by default; add --purge to wipe it)
-curl -fsSL https://raw.githubusercontent.com/YourDoritos/pVPN/main/uninstall.sh | sudo bash
+# One-liner (preserves /etc/pvpn and /var/lib/pvpn by default; add
+# --purge to wipe on-disk state too). Both modes lift live kernel
+# state — kill switch table, policy rules/routes, pvpn0, DNS
+# overrides, hardened sysctls — so uninstalling never leaves the
+# host blackholed, even if the daemon was wedged.
+curl -fsSL https://raw.githubusercontent.com/FrostCalibr/pVPN/main/uninstall.sh | sudo bash
 
 # AUR
 sudo pacman -Rns pvpn-go
 
-# From source
+# From source (removes binaries and all three systemd artifacts;
+# on-disk config/data in /etc/pvpn and /var/lib/pvpn is preserved)
 sudo make uninstall
 ```
 
@@ -297,7 +308,10 @@ Branch on `code`, never on the human-readable `message`.
     "forwarded_proto": null,
     "plan_name": "Proton Unlimited",
     "username": "user@example.com",
-    "last_error": null
+    "last_error": null,
+    "retry_pending": false,
+    "retry_in_sec": 0,
+    "blocked_by_killswitch": false
   }
 }
 ```
@@ -308,6 +322,16 @@ traffic counters are integers, and `last_error` is set when `state` is
 `Error` (including a failed background connect or disconnect). Older daemons
 that do not send `connected_at` are handled by deriving an approximate value
 from `duration_sec`.
+
+Three additive fields expose the daemon's auto-connect supervisor and
+kill-switch hold (older daemons report `false`/`0`):
+`retry_pending` is true while a failed auto-connect is owed a retry
+(`retry_in_sec` is the approximate wait), and `blocked_by_killswitch`
+is true while the kill switch is engaged with no tunnel up — i.e.
+plain traffic is being held until the tunnel connects. That is the
+wedged-boot state (and is now also auto-repaired: see the supervisor
+behavior under `emergency` below). A plain `disconnect` lifts it
+immediately at any time.
 
 #### `servers --json`
 
@@ -407,6 +431,70 @@ stream is NDJSON, no one-shot error envelope is printed after it starts.
 as `null` and `daemon_reachable: false`. `daemon --json` is a reachability
 probe: it exits `0` with `reachable: false` when the daemon is down, rather
 than treating that as a command failure.
+
+#### Emergency bypass: `emergency` and `doctor`
+
+If the kill switch has blackholed the host — for example, the preboot kill
+switch loaded at boot and then auto-connect kept failing (Wi-Fi not yet
+associated, clock not yet synced, Proton's API addresses rotated), so no
+tunnel ever came up — recover plain internet access with:
+
+```console
+$ sudo pvpnctl emergency
+```
+
+This removes the `pvpn0` interface, the fwmark policy routes/rules (routing
+table `51820`, priorities 9999/10000), the `inet pvpn_killswitch` nftables
+table, hardened sysctls (restored from the persisted originals in
+`/var/lib/pvpn/sysctl-originals.json`), DNS overrides under **every**
+backend, and the persisted preboot state (`/var/lib/pvpn/killswitch.state`), so
+the next boot does not reinstate the kill switch either. It works even when
+the daemon is unreachable; a best-effort daemon disconnect is attempted
+first. Traffic is unrestricted afterwards until you reconnect.
+
+Plain `disconnect` also lifts orphaned state now: when no tunnel is live
+but a preboot/runtime kill switch table is loaded, disconnect (like
+`logout`, and like stopping the service) removes it instead of reporting a
+clean `Disconnected` while the host stays blackholed.
+
+Before reaching for either, the auto-connect supervisor should already be
+handling the boot race on its own: the first attempt waits until a default
+route actually exists (not just until `network-online.target`), and a
+failed attempt — session validation, certificate request, handshake — is
+retried indefinitely with exponential backoff (30s doubling to 5m, honoring
+Proton's `Retry-After`) until it succeeds, you disconnect/log out, or the
+failure is permanent (dead session). `status --json` reports
+`retry_pending`/`retry_in_sec`/`blocked_by_killswitch` while this is in
+flight. A background reconciler additionally repairs drift between the
+configured kill switch and the kernel every 30s (e.g. reinstalling the
+table if a firewall reload flushed it under a live tunnel, or removing an
+orphan with no tunnel and no pending connect).
+
+To *see* everything pVPN is holding on the host, without changing
+anything:
+
+```console
+$ pvpnctl doctor          # read-only inventory; works with the daemon down
+$ sudo pvpnctl doctor --fix   # same inventory, then emergency cleanup
+```
+
+`doctor` reports the kill switch table, preboot flag/rules, `pvpn0`,
+policy rules and VPN-table routes, DNS state under all backends
+(direct backup, NetworkManager snippet), current hardened sysctls, and
+the pinned API IPs on disk.
+
+Manual equivalent (note the exact table name — it is `pvpn_killswitch`, not
+`pvpn`):
+
+```bash
+sudo systemctl stop pvpnd   # first, or the daemon's monitor/reconnect recreates the rules
+sudo nft delete table inet pvpn_killswitch
+sudo rm -f /var/lib/pvpn/killswitch.state
+sudo ip rule del priority 9999 2>/dev/null; sudo ip rule del priority 10000 2>/dev/null
+sudo ip route flush table 51820 2>/dev/null
+sudo ip link del pvpn0 2>/dev/null
+sudo resolvectl revert pvpn0 2>/dev/null   # if systemd-resolved owns DNS
+```
 
 #### `profiles --json`
 

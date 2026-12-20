@@ -1,6 +1,6 @@
 [Unit]
 Description=pVPN pre-boot kill switch (blocks egress until pvpnd takes over)
-Documentation=https://github.com/YourDoritos/pVPN#kill-switch
+Documentation=https://github.com/FrostCalibr/pVPN#kill-switch
 # Run as early as possible. DefaultDependencies=no is mandatory to avoid
 # picking up basic.target dependencies that would schedule us after network.
 DefaultDependencies=no

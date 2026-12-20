@@ -3,8 +3,16 @@
 # pVPN installer — fetches prebuilt binaries from a GitHub release
 # and sets up the systemd service and pvpn group.
 #
+# This fork (FrostCalibr/pVPN) is the default download source: it
+# carries diverged features (emergency/doctor commands, the
+# auto-connect supervisor, kill-switch reconciliation) that upstream
+# releases do not have. Override with PVPN_REPO=YourDoritos/pVPN to
+# install upstream instead. NOTE: the default repo must have a
+# published release (with SHA256SUMS) for this script to succeed —
+# tag a release on the fork first.
+#
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/YourDoritos/pVPN/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/FrostCalibr/pVPN/main/install.sh | sudo bash
 #
 # Pin a specific version:
 #   PVPN_VERSION=v0.2.0 curl ... | sudo bash
@@ -13,7 +21,7 @@
 
 set -euo pipefail
 
-REPO="YourDoritos/pVPN"
+REPO="${PVPN_REPO:-FrostCalibr/pVPN}"
 BINDIR="/usr/local/bin"
 SERVICE_DIR="/etc/systemd/system"
 GROUP="pvpn"
@@ -65,7 +73,7 @@ if [ -z "$VERSION" ]; then
         | sed -E 's/.*"tag_name":\s*"([^"]+)"/\1/' \
         | head -n1)
     if [ -z "$VERSION" ]; then
-        die "Could not determine latest release. Set PVPN_VERSION explicitly."
+        die "Could not determine latest release of ${REPO}. Does it have a published release yet? Set PVPN_VERSION explicitly, or PVPN_REPO=YourDoritos/pVPN for upstream."
     fi
 fi
 
@@ -220,7 +228,24 @@ systemctl daemon-reload
 # ConditionPathExists=/var/lib/pvpn/killswitch.state, so enabling it is
 # a no-op until the user actually turns the kill switch on via the TUI.
 systemctl enable pvpn-preboot-killswitch.service 2>/dev/null || true
-systemctl enable --now pvpnd
+# Upgrade path: `enable --now` is a no-op on an already-running service,
+# which would leave the *old* daemon binary running after an install
+# over a live system. Restart explicitly when pvpnd is active.
+if systemctl is-active --quiet pvpnd; then
+    log "pvpnd is running — restarting to load the new binary..."
+    systemctl restart pvpnd
+else
+    systemctl enable --now pvpnd
+fi
+
+# The kill switch is the one feature with a hard external dependency:
+# warn (don't fail) when nft is unavailable so the install still yields
+# a working VPN without it. The preboot unit hardcodes /usr/sbin/nft.
+if ! command -v nft >/dev/null 2>&1; then
+    warn "nft (nftables) not found — install it (package: nftables) to use the kill switch."
+elif [ ! -x /usr/sbin/nft ]; then
+    warn "nft is at $(command -v nft) but pvpn-preboot-killswitch.service expects /usr/sbin/nft — fix its ExecStart if the preboot kill switch matters to you."
+fi
 
 # --- post-install hints ------------------------------------------------------
 
@@ -233,11 +258,12 @@ Next steps:
   • Run: pvpn
     — or —
     pvpnctl status
+  • If anything looks wedged: pvpnctl doctor   (sudo pvpnctl emergency to reset)
 
 Binaries: ${BINDIR}/{pvpn,pvpnd,pvpnctl}
 Config:   /etc/pvpn/config.toml
-Data:     /var/lib/pvpn/
-Service:  ${SERVICE_DIR}/pvpnd.service
+Data:     /var/lib/pvpn/  (session, server cache, preboot kill-switch state, pinned IPs)
+Service:  ${SERVICE_DIR}/pvpnd.service (+ pvpn-preboot-killswitch.service)
 Uninstall:
   curl -fsSL https://raw.githubusercontent.com/${REPO}/main/uninstall.sh | sudo bash
 EOF
