@@ -27,13 +27,19 @@ import (
 // The Android app identifies with the same linux-vpn version pair the
 // Linux client uses: probing the live API (2026-12-10) showed
 // android-vpn@* auth/info attempts are answered 401 regardless of
-// User-Agent, while linux-vpn@6.0.0 returns SRP params. Pin both
-// headers here so the Android build is correct even if the shared
+// User-Agent, while linux-vpn@<core> returns SRP params. Pin both
+// headers to the compiled-in core version (api.BuiltinCoreVersion,
+// currently 6.3.0) so the Android build is correct even if the shared
 // defaults change. Env overrides (PVPN_APPVERSION/PVPN_USERAGENT) are
-// not applicable on Android and are intentionally not consulted.
+// not applicable on Android and are intentionally not consulted;
+// pinning also disables the runtime 5003 self-heal (appversion.go) —
+// a floor raise above the pinned version needs an app update, which
+// ships a new .so anyway.
 func init() {
-	api.AppVersion = "linux-vpn@6.0.0"
-	api.UserAgent = "ProtonVPN/6.0.0 (Linux; go-pvpn)"
+	api.PinAppVersion(
+		"linux-vpn@"+api.BuiltinCoreVersion,
+		"ProtonVPN/"+api.BuiltinCoreVersion+" (Linux; go-pvpn)",
+	)
 }
 
 const (

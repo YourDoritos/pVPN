@@ -13,9 +13,16 @@ type Config struct {
 	Features   FeaturesConfig   `toml:"features"`
 	Server     ServerConfig     `toml:"server"`
 	DNS        DNSConfig        `toml:"dns"`
+	UI         UIConfig         `toml:"ui"`
 	// Profiles are named conditions/preferences applied to one connection.
 	DefaultProfile string             `toml:"default_profile"`
 	Profiles       map[string]Profile `toml:"profiles"`
+}
+
+type UIConfig struct {
+	// Language is "auto" to follow the system locale, or a language code
+	// such as "en" or "de". See internal/i18n.
+	Language string `toml:"language"`
 }
 
 type ConnectionConfig struct {
@@ -87,6 +94,7 @@ func DefaultConfig() *Config {
 		},
 		Server:   ServerConfig{},
 		DNS:      DNSConfig{},
+		UI:       UIConfig{Language: "auto"},
 		Profiles: map[string]Profile{},
 	}
 }

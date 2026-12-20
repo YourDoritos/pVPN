@@ -7,11 +7,15 @@ import (
 	"strings"
 
 	"github.com/YourDoritos/pvpn/internal/config"
+	"github.com/YourDoritos/pvpn/internal/i18n"
 	"github.com/YourDoritos/pvpn/internal/ipc"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
 
+// settingItem.label and the entries of choices are i18n keys, looked up
+// when the view renders so a language switch shows up immediately. The
+// protocol names are product names and are not translated.
 type settingItem struct {
 	label   string
 	key     string
@@ -20,18 +24,72 @@ type settingItem struct {
 }
 
 var settingItems = []settingItem{
-	{label: "Protocol", key: "protocol", kind: "choice", choices: []string{"Smart", "WireGuard", "Stealth"}},
+	{label: "settings.protocol", key: "protocol", kind: "choice"},
+	// Fork feature: named profiles. The label stays a literal (no
+	// i18n key in the locale catalogs); the picker values fill in at
+	// runtime from cfg.Profiles.
 	{label: "Profile", key: "profile", kind: "choice"},
-	{label: "Kill Switch", key: "killswitch", kind: "bool"},
-	{label: "VPN Accelerator", key: "vpn_accelerator", kind: "bool"},
-	{label: "Moderate NAT", key: "moderate_nat", kind: "bool"},
-	{label: "Port Forwarding", key: "port_forwarding", kind: "bool"},
-	{label: "NetShield", key: "netshield", kind: "choice", choices: []string{"Off", "Malware", "Malware+Ads+Trackers"}},
-	{label: "Auto Reconnect", key: "reconnect", kind: "bool"},
-	{label: "Auto Connect", key: "auto_connect", kind: "bool"},
-	{label: "DNS", key: "dns", kind: "dns", choices: []string{"Proton", "Custom"}},
+	{label: "settings.killswitch", key: "killswitch", kind: "bool"},
+	{label: "settings.vpn_accelerator", key: "vpn_accelerator", kind: "bool"},
+	{label: "settings.moderate_nat", key: "moderate_nat", kind: "bool"},
+	{label: "settings.port_forwarding", key: "port_forwarding", kind: "bool"},
+	{label: "settings.netshield", key: "netshield", kind: "choice", choices: []string{"settings.netshield_off", "settings.netshield_malware", "settings.netshield_all"}},
+	{label: "settings.reconnect", key: "reconnect", kind: "bool"},
+	{label: "settings.auto_connect", key: "auto_connect", kind: "bool"},
+	{label: "settings.dns", key: "dns", kind: "dns"},
+	{label: "settings.language", key: "language", kind: "choice"},
 	{label: "", key: "separator", kind: "separator"},
-	{label: "Account", key: "logout", kind: "action"},
+	{label: "settings.account", key: "logout", kind: "action"},
+}
+
+var protocolNames = []string{"Smart", "WireGuard", "Stealth"}
+
+// languageOptions lists what the language picker offers: following the
+// system first, then every bundled translation. It is built from the
+// locale files, so a new translation appears here without code changes.
+func languageOptions() []string {
+	opts := []string{i18n.Auto}
+	for _, l := range i18n.Languages() {
+		opts = append(opts, l.Code)
+	}
+	return opts
+}
+
+// languageLabel is how an option reads in the picker and on the settings
+// row. Each language is shown in its own name, so someone who lands in a
+// language they can't read can still find theirs.
+func languageLabel(opt string) string {
+	if opt == "" || opt == i18n.Auto {
+		return i18n.T("settings.language_system", i18n.Name(i18n.Detect()))
+	}
+	return i18n.Name(opt)
+}
+
+// pickerMaxRows is how many languages the picker shows before scrolling.
+const pickerMaxRows = 10
+
+// settingsLabelWidth is the width of the label column: the longest label
+// in the current language. German labels run past the old fixed 20.
+func settingsLabelWidth() int {
+	w := 20
+	for _, item := range settingItems {
+		if item.label == "" {
+			continue
+		}
+		if lw := lipgloss.Width(i18n.T(item.label)); lw > w {
+			w = lw
+		}
+	}
+	return w
+}
+
+// padLabel pads s to width display columns. fmt's %-20s counts bytes,
+// which comes up short for labels with umlauts.
+func padLabel(s string, width int) string {
+	if gap := width - lipgloss.Width(s); gap > 0 {
+		return s + strings.Repeat(" ", gap)
+	}
+	return s
 }
 
 // LogoutMsg signals the app to return to the login screen.
@@ -45,6 +103,11 @@ type SettingsModel struct {
 	dnsEditing bool
 	dnsInput   string
 	dnsErr     string
+
+	// Language picker popup
+	langPicking bool
+	langCursor  int
+	langScroll  int
 
 	// saveErr holds the last failed write to the config file, so the view
 	// can report it instead of showing "Settings saved!" regardless.
@@ -61,7 +124,7 @@ func (m *SettingsModel) SetSize(w, h int) { m.width = w; m.height = h }
 // InputFocused reports whether a text field inside Settings currently has
 // focus. While it does, the global 1/2/3 tab shortcuts in app.go must not
 // consume key presses (issue #3).
-func (m SettingsModel) InputFocused() bool { return m.dnsEditing }
+func (m SettingsModel) InputFocused() bool { return m.dnsEditing || m.langPicking }
 
 func (m *SettingsModel) SetAccountInfo(username, planName string) {
 	m.username = username
@@ -79,6 +142,10 @@ func (m SettingsModel) Update(msg tea.Msg, cfg *config.Config, dc *ipc.Client) (
 			}
 			return m2, cmd
 		}
+		// So does the language picker
+		if m.langPicking {
+			return m.handleLanguagePicker(msg, cfg), nil
+		}
 
 		switch msg.String() {
 		case "up", "k":
@@ -87,9 +154,12 @@ func (m SettingsModel) Update(msg tea.Msg, cfg *config.Config, dc *ipc.Client) (
 			m.moveCursor(1)
 		case "enter", " ":
 			m2, cmd, changed := m.handleAction(cfg, dc)
-			// Auto-save: a change made here is persisted immediately.
-			// Actions that don't alter the config (opening the DNS
-			// editor, logout) must not rewrite the file.
+			// Auto-save (fork): a change made here is persisted
+			// immediately by handleAction's caller contract. Actions
+			// that don't alter the config (opening the DNS editor or
+			// the language picker, logout) must not rewrite the file.
+			// The language picker saves itself when a choice is made
+			// (handleLanguagePicker), so it must not double-save here.
 			if changed {
 				m2.save(cfg, dc)
 			}
@@ -155,6 +225,12 @@ func (m SettingsModel) handleAction(cfg *config.Config, dc *ipc.Client) (Setting
 		m.dnsInput = strings.Join(cfg.DNS.CustomDNS, " ")
 		m.dnsErr = ""
 		return m, nil, false
+	case "language":
+		if cfg == nil {
+			return m, nil, false
+		}
+		m.openLanguagePicker(cfg)
+		return m, nil, false
 	case "logout":
 		if dc != nil {
 			return m, func() tea.Msg {
@@ -187,7 +263,7 @@ func (m SettingsModel) handleDNSInput(msg tea.KeyMsg, cfg *config.Config) (Setti
 			if len(invalid) > 0 {
 				// Stay in the field so the address can be corrected
 				// rather than losing it and leaving DNS half applied.
-				m.dnsErr = fmt.Sprintf("not a valid IP address: %s", strings.Join(invalid, ", "))
+				m.dnsErr = i18n.T("settings.invalid_ip", strings.Join(invalid, ", "))
 				return m, nil
 			}
 			if len(servers) > 0 {
@@ -349,8 +425,108 @@ func (m *SettingsModel) adjustSetting(cfg *config.Config, dir int) bool {
 	return false
 }
 
+// openLanguagePicker shows the picker with the current choice selected.
+func (m *SettingsModel) openLanguagePicker(cfg *config.Config) {
+	m.langPicking = true
+	m.langCursor = 0
+	for i, o := range languageOptions() {
+		if o == cfg.UI.Language {
+			m.langCursor = i
+			break
+		}
+	}
+	m.langScroll = 0
+	m.clampLanguageScroll()
+}
+
+func (m SettingsModel) handleLanguagePicker(msg tea.KeyMsg, cfg *config.Config) SettingsModel {
+	opts := languageOptions()
+	switch msg.String() {
+	case "up", "k":
+		if m.langCursor > 0 {
+			m.langCursor--
+		}
+	case "down", "j":
+		if m.langCursor < len(opts)-1 {
+			m.langCursor++
+		}
+	case "home", "g":
+		m.langCursor = 0
+	case "end", "G":
+		m.langCursor = len(opts) - 1
+	case "enter", " ":
+		// Apply right away so the user sees the choice; like every other
+		// setting it is written to disk with s.
+		cfg.UI.Language = opts[m.langCursor]
+		i18n.SetLanguage(cfg.UI.Language)
+		m.langPicking = false
+		m.saved = false
+		m.saveErr = nil
+	case "esc", "escape", "q":
+		m.langPicking = false
+	}
+	m.clampLanguageScroll()
+	return m
+}
+
+// clampLanguageScroll keeps the picker's cursor inside the visible window.
+func (m *SettingsModel) clampLanguageScroll() {
+	if m.langCursor < m.langScroll {
+		m.langScroll = m.langCursor
+	}
+	if m.langCursor >= m.langScroll+pickerMaxRows {
+		m.langScroll = m.langCursor - pickerMaxRows + 1
+	}
+}
+
+// viewLanguagePicker renders the language picker popup in place of the
+// settings box.
+func (m SettingsModel) viewLanguagePicker(cfg *config.Config) string {
+	opts := languageOptions()
+	end := m.langScroll + pickerMaxRows
+	if end > len(opts) {
+		end = len(opts)
+	}
+
+	var rows []string
+	for i := m.langScroll; i < end; i++ {
+		opt := opts[i]
+		label := languageLabel(opt)
+		if opt != i18n.Auto {
+			label += StyleDim.Render("  " + opt)
+		}
+		mark := "  "
+		if opt == cfg.UI.Language || (opt == i18n.Auto && cfg.UI.Language == "") {
+			mark = StyleSuccess.Render("✓ ")
+		}
+		if i == m.langCursor {
+			rows = append(rows, StyleSelected.Render("> ")+mark+StyleSelected.Render(label))
+		} else {
+			rows = append(rows, "  "+mark+StyleNormal.Render(label))
+		}
+	}
+
+	var scroll string
+	if len(opts) > pickerMaxRows {
+		scroll = StyleDim.Render(fmt.Sprintf("[%d/%d]", m.langCursor+1, len(opts)))
+	}
+
+	content := lipgloss.JoinVertical(lipgloss.Left,
+		StyleTitle.Render(i18n.T("settings.language_title")), "",
+		lipgloss.JoinVertical(lipgloss.Left, rows...),
+		scroll, "",
+		StyleHelp.Render(i18n.T("settings.help_language")),
+	)
+	box := StyleActiveBox.Width(56).Render(content)
+	return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, box)
+}
+
 func (m SettingsModel) ViewWithConfig(cfg *config.Config) string {
-	title := StyleTitle.Render("Settings")
+	if m.langPicking && cfg != nil {
+		return m.viewLanguagePicker(cfg)
+	}
+	title := StyleTitle.Render(i18n.T("settings.title"))
+	labelW := settingsLabelWidth()
 
 	var rows []string
 	for i, item := range settingItems {
@@ -361,10 +537,10 @@ func (m SettingsModel) ViewWithConfig(cfg *config.Config) string {
 
 		var line string
 		if item.key == "logout" {
-			line = m.renderAccountRow()
+			line = m.renderAccountRow(labelW)
 		} else {
 			value := getSettingValue(cfg, item, m.dnsEditing && m.cursor == i, m.dnsInput)
-			line = fmt.Sprintf("%-20s  %s", item.label, value)
+			line = padLabel(i18n.T(item.label), labelW) + "  " + value
 		}
 
 		if i == m.cursor {
@@ -379,17 +555,18 @@ func (m SettingsModel) ViewWithConfig(cfg *config.Config) string {
 	case m.dnsErr != "":
 		statusLine = StyleError.Render(m.dnsErr)
 	case m.saveErr != nil:
-		statusLine = StyleError.Render("Could not save: " + m.saveErr.Error())
+		statusLine = StyleError.Render(i18n.T("settings.save_failed", m.saveErr))
 	case m.saved:
-		statusLine = StyleSuccess.Render("Settings saved!")
+		statusLine = StyleSuccess.Render(i18n.T("settings.saved"))
 	}
 
-	// Auto-save: changes persist as soon as they're made. Keep "s: save"
-	// (and the same layout) for anyone used to the manual key, and say so
-	// rather than claiming saving requires a keypress.
-	helpText := "j/k: navigate  enter/space: toggle  left/right: adjust  s: save\nchanges are saved automatically"
+	// Auto-save (fork): changes persist as soon as they're made; the
+	// upstream help keys still mention "[s] Save", so append the
+	// auto-save note (its own i18n key) rather than the fork's old
+	// hard-coded English line.
+	helpText := i18n.T("settings.help") + " · " + i18n.T("settings.help_autosave")
 	if m.dnsEditing {
-		helpText = "DNS IPs (comma/space separated)  empty = Proton  enter: confirm  esc: cancel  saved automatically"
+		helpText = i18n.T("settings.help_dns") + " · " + i18n.T("settings.help_autosave")
 	}
 	help := StyleHelp.Render(helpText)
 
@@ -408,24 +585,23 @@ func (m SettingsModel) ViewWithConfig(cfg *config.Config) string {
 	return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, box)
 }
 
-func (m SettingsModel) renderAccountRow() string {
+func (m SettingsModel) renderAccountRow(labelW int) string {
+	label := padLabel(i18n.T("settings.account"), labelW)
 	if m.username == "" {
-		return fmt.Sprintf("%-20s  %s", "Account", StyleDim.Render("not logged in"))
+		return label + "  " + StyleDim.Render(i18n.T("settings.not_logged_in"))
 	}
 	obfuscated := obfuscateUsername(m.username)
 	plan := m.planName
 	if plan == "" {
-		plan = "Unknown"
+		plan = i18n.T("settings.plan_unknown")
 	}
 	// Two lines, not one. The settings box is 60 columns; label, address,
 	// plan and hint on a single row come to about 75, and the overflow wrapped
 	// out past the box border instead of inside it.
-	return fmt.Sprintf("%-20s  %s  %s\n%-20s  %s",
-		"Account",
-		StyleValue.Render(obfuscated),
-		StyleDim.Render("("+plan+")"),
-		"",
-		StyleWarning.Render("[enter to logout]"))
+	return label + "  " + StyleValue.Render(obfuscated) + "  " + StyleDim.Render("("+plan+")") +
+		// The extra 2 make up for the "> " / "  " cursor prefix the view
+		// puts in front of the first line only.
+		"\n" + strings.Repeat(" ", labelW+2) + "  " + StyleWarning.Render(i18n.T("settings.logout_hint"))
 }
 
 func obfuscateUsername(username string) string {
@@ -462,7 +638,7 @@ func getSettingValue(cfg *config.Config, item settingItem, editing bool, dnsInpu
 		case "stealth":
 			idx = 2
 		}
-		return choiceValue(idx, item.choices)
+		return StyleValue.Render(protocolNames[idx])
 	case "killswitch":
 		return boolValue(cfg.Connection.KillSwitch)
 	case "vpn_accelerator":
@@ -473,6 +649,8 @@ func getSettingValue(cfg *config.Config, item settingItem, editing bool, dnsInpu
 		return boolValue(cfg.Features.PortForwarding)
 	case "netshield":
 		return choiceValue(cfg.Features.NetShield, item.choices)
+	case "language":
+		return StyleValue.Render(languageLabel(cfg.UI.Language))
 	case "reconnect":
 		return boolValue(cfg.Connection.Reconnect)
 	case "auto_connect":
@@ -485,23 +663,23 @@ func getSettingValue(cfg *config.Config, item settingItem, editing bool, dnsInpu
 		if len(cfg.DNS.CustomDNS) > 0 {
 			return StyleValue.Render(strings.Join(cfg.DNS.CustomDNS, ", "))
 		}
-		return StyleDim.Render("Proton (10.2.0.1)")
+		return StyleDim.Render(i18n.T("settings.dns_proton"))
 	}
 	return "?"
 }
 
 func boolValue(v bool) string {
 	if v {
-		return StyleSuccess.Render("ON")
+		return StyleSuccess.Render(i18n.T("settings.on"))
 	}
-	return StyleDim.Render("OFF")
+	return StyleDim.Render(i18n.T("settings.off"))
 }
 
 func choiceValue(idx int, choices []string) string {
 	if idx < 0 || idx >= len(choices) {
 		return "?"
 	}
-	return StyleValue.Render(choices[idx])
+	return StyleValue.Render(i18n.T(choices[idx]))
 }
 
 func profileNames(cfg *config.Config) []string {
