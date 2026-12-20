@@ -108,6 +108,11 @@ name = "Deutsch"
 "settings.help" = "[↑/↓] Wählen — [Enter] Umschalten — [←/→] Ändern — [s] Speichern"
 "settings.help_dns" = "DNS-IPs, mit Komma oder Leerzeichen getrennt, leer = Proton — [Enter] Übernehmen — [Esc] Abbrechen"
 "settings.help_autosave" = "Änderungen werden automatisch gespeichert"
+"settings.profile" = "Profil"
+"settings.profile_title" = "Profil wählen"
+"settings.profile_none" = "keines"
+"settings.help_profile" = "[↑/↓] Bewegen — [Enter] Auswahl — [Esc] Abbrechen"
+"status.profile" = "Profil"
 
 [countries]
 AD = "Andorra"

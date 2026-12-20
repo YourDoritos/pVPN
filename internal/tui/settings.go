@@ -25,10 +25,9 @@ type settingItem struct {
 
 var settingItems = []settingItem{
 	{label: "settings.protocol", key: "protocol", kind: "choice"},
-	// Fork feature: named profiles. The label stays a literal (no
-	// i18n key in the locale catalogs); the picker values fill in at
-	// runtime from cfg.Profiles.
-	{label: "Profile", key: "profile", kind: "choice"},
+	// Fork feature: named profiles. The picker values fill in at
+	// runtime from cfg.Profiles (plus "" = none).
+	{label: "settings.profile", key: "profile", kind: "choice"},
 	{label: "settings.killswitch", key: "killswitch", kind: "bool"},
 	{label: "settings.vpn_accelerator", key: "vpn_accelerator", kind: "bool"},
 	{label: "settings.moderate_nat", key: "moderate_nat", kind: "bool"},
@@ -109,6 +108,11 @@ type SettingsModel struct {
 	langCursor  int
 	langScroll  int
 
+	// Profile picker popup (mirrors the language picker)
+	profilePicking bool
+	profileCursor  int
+	profileScroll  int
+
 	// saveErr holds the last failed write to the config file, so the view
 	// can report it instead of showing "Settings saved!" regardless.
 	saveErr error
@@ -124,7 +128,9 @@ func (m *SettingsModel) SetSize(w, h int) { m.width = w; m.height = h }
 // InputFocused reports whether a text field inside Settings currently has
 // focus. While it does, the global 1/2/3 tab shortcuts in app.go must not
 // consume key presses (issue #3).
-func (m SettingsModel) InputFocused() bool { return m.dnsEditing || m.langPicking }
+func (m SettingsModel) InputFocused() bool {
+	return m.dnsEditing || m.langPicking || m.profilePicking
+}
 
 func (m *SettingsModel) SetAccountInfo(username, planName string) {
 	m.username = username
@@ -142,9 +148,32 @@ func (m SettingsModel) Update(msg tea.Msg, cfg *config.Config, dc *ipc.Client) (
 			}
 			return m2, cmd
 		}
-		// So does the language picker
+		// So does the language picker. Auto-save on selection (fork
+		// semantics): handleLanguagePicker only mutates cfg, so persist
+		// here when it actually changed — upstream's save-on-s flow is
+		// not the fork's contract.
 		if m.langPicking {
-			return m.handleLanguagePicker(msg, cfg), nil
+			before := ""
+			if cfg != nil {
+				before = cfg.UI.Language
+			}
+			m2 := m.handleLanguagePicker(msg, cfg)
+			if cfg != nil && cfg.UI.Language != before {
+				m2.save(cfg, dc)
+			}
+			return m2, nil
+		}
+		// And so does the profile picker.
+		if m.profilePicking {
+			before := ""
+			if cfg != nil {
+				before = cfg.DefaultProfile
+			}
+			m2 := m.handleProfilePicker(msg, cfg)
+			if cfg != nil && cfg.DefaultProfile != before {
+				m2.save(cfg, dc)
+			}
+			return m2, nil
 		}
 
 		switch msg.String() {
@@ -230,6 +259,12 @@ func (m SettingsModel) handleAction(cfg *config.Config, dc *ipc.Client) (Setting
 			return m, nil, false
 		}
 		m.openLanguagePicker(cfg)
+		return m, nil, false
+	case "profile":
+		if cfg == nil {
+			return m, nil, false
+		}
+		m.openProfilePicker(cfg)
 		return m, nil, false
 	case "logout":
 		if dc != nil {
@@ -330,8 +365,6 @@ func (m *SettingsModel) toggleSetting(cfg *config.Config) bool {
 		default:
 			cfg.Connection.Protocol = "smart"
 		}
-	case "profile":
-		return m.adjustSetting(cfg, 1)
 	case "killswitch":
 		cfg.Connection.KillSwitch = !cfg.Connection.KillSwitch
 	case "vpn_accelerator":
@@ -521,9 +554,108 @@ func (m SettingsModel) viewLanguagePicker(cfg *config.Config) string {
 	return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, box)
 }
 
+// openProfilePicker shows the profile picker with the current default
+// selected (index 0 is "" = no profile, from profileNames).
+func (m *SettingsModel) openProfilePicker(cfg *config.Config) {
+	m.profilePicking = true
+	m.profileCursor = 0
+	for i, name := range profileNames(cfg) {
+		if name == cfg.DefaultProfile {
+			m.profileCursor = i
+			break
+		}
+	}
+	m.profileScroll = 0
+	m.clampProfileScroll()
+}
+
+func (m SettingsModel) handleProfilePicker(msg tea.KeyMsg, cfg *config.Config) SettingsModel {
+	opts := profileNames(cfg)
+	switch msg.String() {
+	case "up", "k":
+		if m.profileCursor > 0 {
+			m.profileCursor--
+		}
+	case "down", "j":
+		if m.profileCursor < len(opts)-1 {
+			m.profileCursor++
+		}
+	case "home", "g":
+		m.profileCursor = 0
+	case "end", "G":
+		m.profileCursor = len(opts) - 1
+	case "enter", " ":
+		if cfg != nil && m.profileCursor >= 0 && m.profileCursor < len(opts) {
+			cfg.DefaultProfile = opts[m.profileCursor]
+		}
+		m.profilePicking = false
+		m.saved = false
+		m.saveErr = nil
+	case "esc", "escape", "q":
+		m.profilePicking = false
+	}
+	m.clampProfileScroll()
+	return m
+}
+
+// clampProfileScroll keeps the profile picker's cursor in its window.
+func (m *SettingsModel) clampProfileScroll() {
+	if m.profileCursor < m.profileScroll {
+		m.profileScroll = m.profileCursor
+	}
+	if m.profileCursor >= m.profileScroll+pickerMaxRows {
+		m.profileScroll = m.profileCursor - pickerMaxRows + 1
+	}
+}
+
+// viewProfilePicker renders the profile picker popup in place of the
+// settings box: profile names (plus "none" for no profile), with the
+// active default marked.
+func (m SettingsModel) viewProfilePicker(cfg *config.Config) string {
+	opts := profileNames(cfg)
+	end := m.profileScroll + pickerMaxRows
+	if end > len(opts) {
+		end = len(opts)
+	}
+
+	var rows []string
+	for i := m.profileScroll; i < end; i++ {
+		label := opts[i]
+		if label == "" {
+			label = i18n.T("settings.profile_none")
+		}
+		mark := "  "
+		if opts[i] == cfg.DefaultProfile {
+			mark = StyleSuccess.Render("✓ ")
+		}
+		if i == m.profileCursor {
+			rows = append(rows, StyleSelected.Render("> ")+mark+StyleSelected.Render(label))
+		} else {
+			rows = append(rows, "  "+mark+StyleNormal.Render(label))
+		}
+	}
+
+	var scroll string
+	if len(opts) > pickerMaxRows {
+		scroll = StyleDim.Render(fmt.Sprintf("[%d/%d]", m.profileCursor+1, len(opts)))
+	}
+
+	content := lipgloss.JoinVertical(lipgloss.Left,
+		StyleTitle.Render(i18n.T("settings.profile_title")), "",
+		lipgloss.JoinVertical(lipgloss.Left, rows...),
+		scroll, "",
+		StyleHelp.Render(i18n.T("settings.help_profile")),
+	)
+	box := StyleActiveBox.Width(56).Render(content)
+	return lipgloss.Place(m.width, m.height-1, lipgloss.Center, lipgloss.Center, box)
+}
+
 func (m SettingsModel) ViewWithConfig(cfg *config.Config) string {
 	if m.langPicking && cfg != nil {
 		return m.viewLanguagePicker(cfg)
+	}
+	if m.profilePicking && cfg != nil {
+		return m.viewProfilePicker(cfg)
 	}
 	title := StyleTitle.Render(i18n.T("settings.title"))
 	labelW := settingsLabelWidth()
@@ -627,7 +759,7 @@ func getSettingValue(cfg *config.Config, item settingItem, editing bool, dnsInpu
 	case "profile":
 		name := cfg.DefaultProfile
 		if name == "" {
-			name = "none"
+			name = i18n.T("settings.profile_none")
 		}
 		return StyleValue.Render(name)
 	case "protocol":

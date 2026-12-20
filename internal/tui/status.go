@@ -24,6 +24,7 @@ type StatusModel struct {
 	connectedAt    time.Time
 	forwardedPort  uint16
 	forwardedProto string
+	profileName    string
 	info           vpn.ConnectionInfo
 	stats          *vpn.PeerStats
 	err            error
@@ -63,6 +64,7 @@ func (m *StatusModel) SetDisconnected() {
 	m.forwardedPort = 0
 	m.forwardedProto = ""
 	m.entryCountry = ""
+	m.profileName = ""
 }
 
 // Daemon mode setters
@@ -95,6 +97,7 @@ func (m *StatusModel) SetConnectedFromDaemon(data *ipc.StatusData) {
 	m.connectedAt = time.Now().Add(-time.Duration(data.Duration) * time.Second)
 	m.forwardedPort = data.ForwardedPort
 	m.forwardedProto = data.ForwardedProto
+	m.profileName = data.Profile
 	m.info = vpn.ConnectionInfo{
 		ServerName:     data.Server,
 		ServerIP:       data.ServerIP,
@@ -327,6 +330,10 @@ func (m StatusModel) viewConnected() string {
 			kvRow(i18n.T("status.route"), fmt.Sprintf("%s %s -> %s %s",
 				countryFlag(m.entryCountry), m.entryCountry,
 				countryFlag(m.country), m.country)))
+	}
+
+	if m.profileName != "" {
+		rows = append(rows, kvRow(i18n.T("status.profile"), m.profileName))
 	}
 
 	if m.forwardedPort > 0 {

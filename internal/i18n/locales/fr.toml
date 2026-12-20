@@ -107,6 +107,11 @@ name = "Français"
 "settings.help" = "[▼/▲] Naviguer — [Entrée] Changer la valeur — [s] Sauvegarder"
 "settings.help_dns" = "IP(s) DNS (séparées par virgule/espace) — Vide = DNS de ProtonVPN — [Entrée] Confirmer — [Échap] Annuler"
 "settings.help_autosave" = "modifications enregistrées automatiquement"
+"settings.profile" = "Profil"
+"settings.profile_title" = "Choisir un profil"
+"settings.profile_none" = "aucun"
+"settings.help_profile" = "[↑/↓] Déplacer — [Entrée] Sélectionner — [Échap] Annuler"
+"status.profile" = "Profil"
 
 [countries]
 AD = "Andorre"

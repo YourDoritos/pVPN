@@ -139,6 +139,9 @@ type StatusData struct {
 	RetryPending        bool  `json:"retry_pending,omitempty"`
 	RetryInSec          int64 `json:"retry_in_sec,omitempty"`
 	BlockedByKillSwitch bool  `json:"blocked_by_killswitch,omitempty"`
+	// Profile is the named profile the live connection was built with
+	// ("" = none / not connected). Appended + omitempty.
+	Profile string `json:"profile,omitempty"`
 }
 
 // ConnectAck is returned by the daemon as soon as a connect request has

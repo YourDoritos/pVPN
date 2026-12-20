@@ -111,6 +111,11 @@ name = "English"
 "settings.help" = "[↑/↓] Navigate — [Enter] Toggle — [←/→] Adjust — [s] Save"
 "settings.help_dns" = "DNS IPs, comma or space separated, empty = Proton — [Enter] Confirm — [Esc] Cancel"
 "settings.help_autosave" = "changes saved automatically"
+"settings.profile" = "Profile"
+"settings.profile_title" = "Choose profile"
+"settings.profile_none" = "none"
+"settings.help_profile" = "[↑/↓] Move — [Enter] Select — [Esc] Cancel"
+"status.profile" = "Profile"
 
 [countries]
 AD = "Andorra"

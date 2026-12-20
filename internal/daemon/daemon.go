@@ -165,6 +165,9 @@ type Daemon struct {
 	connectingCountry string
 	connectingEntry   string
 	lastError         string
+	// lastProfile is the named profile the published connection was
+	// built with ("" = none). Set at publish time in doConnect.
+	lastProfile string
 
 	// emergencyCleanup tears down orphaned kill switch state when a
 	// disconnect arrives with no live connection (see cmdDisconnect).
@@ -1055,6 +1058,7 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 	retryActive := d.autoRetryActive
 	retryNextAt := d.autoRetryNextAt
 	userStopped := d.userStopped
+	lastProfile := d.lastProfile
 	d.mu.RUnlock()
 
 	d.cfgMu.RLock()
@@ -1110,6 +1114,7 @@ func (d *Daemon) cmdStatus() *ipc.Response {
 			data.LastError = info.LastError.Error()
 		}
 		data.Protocol = conn.Protocol()
+		data.Profile = lastProfile
 	case lastError != "":
 		// The last connect attempt failed before a Connection object was
 		// published. Surface the real reason instead of Disconnected.
@@ -1550,6 +1555,7 @@ func (d *Daemon) doConnect(server *api.LogicalServer, protocol string, gen uint6
 	d.connectingCountry = ""
 	d.connectingEntry = ""
 	d.lastError = ""
+	d.lastProfile = profileName
 	d.startStatsBroadcasterLocked(conn)
 	d.mu.Unlock()
 
@@ -1587,6 +1593,7 @@ func (d *Daemon) cmdDisconnect() *ipc.Response {
 	// so it cannot reconnect seconds later, and mark the kill switch
 	// undesired for the reconciler.
 	d.stopAutoRetryLocked()
+	d.lastProfile = ""
 	d.mu.Unlock()
 
 	ack := ipc.DisconnectAck{Action: "disconnect", State: "Disconnected"}
@@ -1747,6 +1754,7 @@ func (d *Daemon) cmdLogout() *ipc.Response {
 	// Logout is explicit stop intent: disarm the supervisor so it
 	// cannot reconnect (or keep the kill switch desired) afterwards.
 	d.stopAutoRetryLocked()
+	d.lastProfile = ""
 	d.mu.Unlock()
 
 	if conn != nil {

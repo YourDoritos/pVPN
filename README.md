@@ -311,7 +311,8 @@ Branch on `code`, never on the human-readable `message`.
     "last_error": null,
     "retry_pending": false,
     "retry_in_sec": 0,
-    "blocked_by_killswitch": false
+    "blocked_by_killswitch": false,
+    "profile": null
   }
 }
 ```
@@ -630,20 +631,20 @@ Note: Custom DNS bypasses NetShield ad/tracker blocking.
 
 ## Config
 
-Stored in `~/.config/pvpn/config.toml` (respects `SUDO_USER` for the real home directory).
-Session data in `~/.local/share/pvpn/session.enc` (encrypted with machine-id derived key).
+Stored in `/etc/pvpn/config.toml`.
+Session data in `/var/lib/pvpn/session.enc` (encrypted with a machine-id derived key).
 
 ## Android
 
-A lightweight Android client lives in [`android/`](android/README.md): a
-single-screen Kotlin/Compose app that reuses this repo's Go Proton API
-core (`internal/api`) through a gomobile bridge
-(`android/mobilebridge/`) and tunnels with a wireguard-go device
-inside that same Go library (one Go runtime — see
-`android/mobilebridge/tunnel.go`). It is built for **free accounts** (Tier-0
-servers only, no paid certificate features). Plain WireGuard for now —
-no Stealth or Local Agent yet. Build steps, architecture, and
-verification status are in [`android/README.md`](android/README.md).
+The Android client lives **outside this repo** in the sibling
+directory `../pVPN-android/` (same parent folder as this checkout):
+a single-screen Kotlin/Compose app that reuses this repo's Go Proton
+API core (`internal/api`) through a gomobile bridge, wired back via
+a `replace` directive in its own `go.mod`. It is built for **free
+accounts** (Tier-0 servers only, no paid certificate features).
+Plain WireGuard for now — no Stealth or Local Agent yet. Build
+steps, architecture, and verification status are in
+`../pVPN-android/README.md`.
 
 ## Repository layout
 
@@ -651,8 +652,7 @@ verification status are in [`android/README.md`](android/README.md).
 |---|---|
 | `cmd/pvpnd`, `cmd/pvpn`, `cmd/pvpnctl` | Linux daemon, TUI, CLI (built by `make build`) |
 | `internal/` | Shared Go core: Proton API, VPN, daemon, TUI, IPC, Stealth |
-| `android/mobilebridge/` | gomobile facade over `internal/api` for Android |
-| `android/app/` | Kotlin Android app (Gradle) |
+| `../pVPN-android/` (sibling, not in this repo) | Android app + gomobile bridge over `internal/api` |
 | `dist/` | systemd units, PKGBUILD (referenced by Makefile/installers/CI) |
 | `tools/screenshot/` | README screenshot generator (`make screenshots`) |
 | `assets/`, `docs/` | README images, project spec |

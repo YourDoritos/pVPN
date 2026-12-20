@@ -136,7 +136,7 @@ func UserAgent() string {
 // PinAppVersion pins explicit header values and disables automatic
 // healing, exactly like PVPN_APPVERSION does. It exists for embedders
 // that cannot use environment variables (the Android gomobile bridge
-// in android/mobilebridge) and must guarantee a specific identity:
+// in the sibling ../pVPN-android repo) and must guarantee a specific identity:
 // probing showed the API answers android-vpn@* identifies with 401
 // regardless of User-Agent, while the linux-vpn@ pair returns SRP
 // params. Either value may be empty to pin only the other.

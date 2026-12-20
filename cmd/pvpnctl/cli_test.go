@@ -250,7 +250,7 @@ func TestBuildStatusOutputNullsAndStates(t *testing.T) {
 	if out.State != "Disconnected" {
 		t.Fatalf("state = %q", out.State)
 	}
-	if out.Server != nil || out.ServerIP != nil || out.Country != nil || out.LastError != nil {
+	if out.Server != nil || out.ServerIP != nil || out.Country != nil || out.LastError != nil || out.Profile != nil {
 		t.Fatalf("optional fields should be nil: %+v", out)
 	}
 	if out.DurationSec != 0 || out.RxBytes != 0 || out.TxBytes != 0 {
@@ -262,6 +262,7 @@ func TestBuildStatusOutputNullsAndStates(t *testing.T) {
 		Server:      "DE#1",
 		Duration:    90,
 		ConnectedAt: "2026-01-02T03:04:05Z",
+		Profile:     "work",
 	})
 	if connected.State != "Connected" {
 		t.Fatalf("state = %q", connected.State)
@@ -271,6 +272,9 @@ func TestBuildStatusOutputNullsAndStates(t *testing.T) {
 	}
 	if connected.ConnectedAt == nil || *connected.ConnectedAt != "2026-01-02T03:04:05Z" {
 		t.Fatalf("connected_at = %v", connected.ConnectedAt)
+	}
+	if connected.Profile == nil || *connected.Profile != "work" {
+		t.Fatalf("profile = %v, want work", connected.Profile)
 	}
 }
 

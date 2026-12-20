@@ -107,9 +107,10 @@ type statusOutput struct {
 	Username       *string `json:"username"`
 	LastError      *string `json:"last_error"`
 	// Supervisor visibility (additive; older daemons report false/0).
-	RetryPending        bool  `json:"retry_pending"`
-	RetryInSec          int64 `json:"retry_in_sec"`
-	BlockedByKillSwitch bool  `json:"blocked_by_killswitch"`
+	RetryPending        bool    `json:"retry_pending"`
+	RetryInSec          int64   `json:"retry_in_sec"`
+	BlockedByKillSwitch bool    `json:"blocked_by_killswitch"`
+	Profile             *string `json:"profile"`
 }
 
 func buildStatusOutput(st *ipc.StatusData) statusOutput {
@@ -132,6 +133,7 @@ func buildStatusOutput(st *ipc.StatusData) statusOutput {
 		RetryPending:        st.RetryPending,
 		RetryInSec:          st.RetryInSec,
 		BlockedByKillSwitch: st.BlockedByKillSwitch,
+		Profile:             strPtr(st.Profile),
 	}
 	if st.ForwardedPort > 0 {
 		p := int(st.ForwardedPort)
@@ -438,6 +440,9 @@ func printStatusText(w io.Writer, st *ipc.StatusData) {
 		}
 		fmt.Fprintf(w, "IP:       %s\n", st.ServerIP)
 		fmt.Fprintf(w, "Protocol: %s\n", st.Protocol)
+		if st.Profile != "" {
+			fmt.Fprintf(w, "Profile:  %s\n", st.Profile)
+		}
 		fmt.Fprintf(w, "Duration: %s\n", humanDuration(st.Duration))
 		fmt.Fprintf(w, "Upload:   %s\n", humanBytes(st.TxBytes))
 		fmt.Fprintf(w, "Download: %s\n", humanBytes(st.RxBytes))
